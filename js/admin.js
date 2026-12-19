@@ -1,5 +1,5 @@
 // ============================================================
-// ADMIN PORTAL MODULE (ENTERPRISE EDITION)
+// ADMIN PORTAL MODULE (ENTERPRISE EDITION & EXECUTIVE REPORTS)
 // ============================================================
 
 import { 
@@ -8,6 +8,7 @@ import {
   doc, 
   setDoc, 
   addDoc, 
+  getDoc,
   getDocs, 
   query, 
   orderBy, 
@@ -16,37 +17,114 @@ import {
   deleteDoc,
   updateDoc
 } from "./firebase-config.js";
-import { showToast, currentUser, playSoundFeedback } from "./auth.js";
-import { CLASSROOM_CONFIG } from "./student.js";
+import { showToast, currentUser, playSoundFeedback, adminCreateFacultyAccount, adminCreateStudentAccount } from "./auth.js";
+import { CLASSROOM_CONFIG, loadClassroomConfig, updateClassroomConfig } from "./student.js";
+import { escapeHtml, safeImageUrl } from "./utils.js";
+
+let adminGeofenceCircle = null;
 
 let adminAttendanceUnsubscribe = null;
 let adminStudentsUnsubscribe = null;
 let adminSchedulesUnsubscribe = null;
+let adminFacultyUnsubscribe = null;
+let adminSessionsUnsubscribe = null;
 let adminMap = null;
 let analyticsLineChart = null;
 let departmentDoughnutChart = null;
 
 let allAttendanceRecords = [];
 let allStudentsList = [];
+let allFacultyList = [];
+let allSessionsList = [];
 let studentRegPhoto = null;
 let regCamStream = null;
 
 // Initialize Admin Dashboard
 export function initAdminDashboard() {
+  initAnalyticsCharts();
   listenToAdminAttendance();
   listenToAdminStudents();
+  listenToAdminFaculty();
   listenToAdminSchedules();
-  initAnalyticsCharts();
+  listenToAdminSessions();
+}
+
+function getLocalDateKey(dateObj) {
+  const y = dateObj.getFullYear();
+  const m = String(dateObj.getMonth() + 1).padStart(2, "0");
+  const d = String(dateObj.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
+function getSessionStartDate(sess) {
+  if (typeof sess.startMillis === "number") return new Date(sess.startMillis);
+  if (sess.startTime && sess.startTime.toDate) return sess.startTime.toDate();
+  return null;
+}
+
+function isSessionConcluded(sess, nowMs = Date.now()) {
+  return sess.status === "CLOSED" || (typeof sess.expiresAt === "number" && sess.expiresAt <= nowMs);
+}
+
+function refreshAdminAnalytics() {
+  const todayCountEl = document.getElementById("adminTodayAttendanceCount");
+  const totalCountEl = document.getElementById("adminTotalRecordsCount");
+  const rateCountEl = document.getElementById("adminAttendanceRateMetric");
+
+  const todayKey = getLocalDateKey(new Date());
+  let todayPresent = 0;
+  const todayRecordedSessionIds = new Set();
+
+  allAttendanceRecords.forEach(rec => {
+    if (rec.date && rec.date.toDate) {
+      if (getLocalDateKey(rec.date.toDate()) === todayKey) {
+        if (rec.status === "Present" || rec.status === "Late" || rec.status === "On-Duty (OD)") {
+          todayPresent++;
+        }
+        if (rec.sessionId) todayRecordedSessionIds.add(rec.sessionId);
+      }
+    }
+  });
+
+  if (todayCountEl) todayCountEl.textContent = todayPresent.toString();
+  if (totalCountEl) totalCountEl.textContent = allAttendanceRecords.length.toString();
+
+  if (rateCountEl) {
+    let expectedToday = 0;
+    const todaySessions = allSessionsList.filter(s => {
+      const sd = getSessionStartDate(s);
+      return sd && getLocalDateKey(sd) === todayKey;
+    });
+
+    todaySessions.forEach(sess => {
+      const sessSem = String(sess.semester || "").trim().toUpperCase();
+      const sessSec = String(sess.section || "").trim().toUpperCase();
+      const matchingStudents = allStudentsList.filter(st =>
+        String(st.semester || "").trim().toUpperCase() === sessSem &&
+        String(st.section || "").trim().toUpperCase() === sessSec
+      ).length;
+      expectedToday += matchingStudents;
+    });
+
+    // Include records today whose session isn't already accounted for
+    const extraTodayRecords = allAttendanceRecords.filter(rec => {
+      if (!rec.date || !rec.date.toDate || getLocalDateKey(rec.date.toDate()) !== todayKey) return false;
+      return !rec.sessionId || !todaySessions.some(s => s.id === rec.sessionId);
+    }).length;
+    expectedToday += extraTodayRecords;
+
+    const pct = expectedToday > 0 ? Math.min(100, Math.round((todayPresent / expectedToday) * 100)) : 0;
+    rateCountEl.textContent = `${pct}%`;
+  }
+
+  renderDefaultersTable(allAttendanceRecords, allStudentsList, allSessionsList);
+  updateLineChartData(allAttendanceRecords, allSessionsList, allStudentsList);
+  updateDepartmentChart(allStudentsList);
 }
 
 // 1. Realtime Attendance Records
 export function listenToAdminAttendance() {
   if (adminAttendanceUnsubscribe) adminAttendanceUnsubscribe();
-
-  const tbody = document.getElementById("adminAttendanceTableBody");
-  const todayCountEl = document.getElementById("adminTodayAttendanceCount");
-  const totalCountEl = document.getElementById("adminTotalRecordsCount");
-  const rateCountEl = document.getElementById("adminAttendanceRateMetric");
 
   const q = query(collection(db, "attendance"));
 
@@ -60,31 +138,22 @@ export function listenToAdminAttendance() {
       return timeB - timeA;
     });
 
-    // Compute Today's Count
-    const today = new Date().toDateString();
-    let todayCount = 0;
-
-    allAttendanceRecords.forEach(rec => {
-      if (rec.date && rec.date.toDate) {
-        if (rec.date.toDate().toDateString() === today && rec.status === "Present") {
-          todayCount++;
-        }
-      }
-    });
-
-    if (todayCountEl) todayCountEl.textContent = todayCount.toString();
-    if (totalCountEl) totalCountEl.textContent = allAttendanceRecords.length.toString();
-    
-    // Compute attendance rate percentage
-    if (rateCountEl) {
-      const totalStudents = allStudentsList.length || 1;
-      const pct = Math.min(100, Math.round((todayCount / totalStudents) * 100));
-      rateCountEl.textContent = `${pct}%`;
-    }
-
     renderAdminAttendanceTable(allAttendanceRecords);
     updateAdminMapPins(allAttendanceRecords);
-    updateLineChartData(allAttendanceRecords);
+    refreshAdminAnalytics();
+  });
+}
+
+// Listen to all Faculty Live Sessions for accurate absence & rate calculation
+export function listenToAdminSessions() {
+  if (adminSessionsUnsubscribe) adminSessionsUnsubscribe();
+
+  const q = query(collection(db, "live_sessions"));
+  adminSessionsUnsubscribe = onSnapshot(q, (snapshot) => {
+    allSessionsList = snapshot.docs.map(d => ({ id: d.id, ...d.data() }));
+    refreshAdminAnalytics();
+  }, (err) => {
+    console.warn("Could not listen to live_sessions:", err.message);
   });
 }
 
@@ -94,7 +163,7 @@ export function renderAdminAttendanceTable(records) {
   if (!tbody) return;
 
   if (records.length === 0) {
-    tbody.innerHTML = `<tr><td colspan="6" style="text-align: center; color: var(--text-dim); padding: 2.5rem;">No attendance records found.</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="7" style="text-align: center; color: var(--text-dim); padding: 2.5rem;">No attendance records found.</td></tr>`;
     return;
   }
 
@@ -107,11 +176,20 @@ export function renderAdminAttendanceTable(records) {
     }
 
     const isPresent = rec.status === "Present";
-    const statusBadgeClass = isPresent ? "status-present" : "status-failed";
-    const statusIcon = isPresent ? "fa-circle-check" : "fa-circle-xmark";
+    const isLate = rec.status === "Late";
+    const isOD = rec.status === "On-Duty (OD)" || rec.status === "Leave";
+    const statusBadgeClass = isPresent ? "status-present" : isLate ? "status-warning" : isOD ? "status-info" : "status-failed";
+    const statusIcon = isPresent ? "fa-circle-check" : isLate ? "fa-clock" : "fa-circle-xmark";
 
     const lat = rec.latitude ? rec.latitude.toFixed(4) : "—";
     const lng = rec.longitude ? rec.longitude.toFixed(4) : "—";
+    const safeName = escapeHtml(rec.studentName || rec.email || "Student");
+    const safeEmail = escapeHtml(rec.email || "");
+    const safeUsn = escapeHtml(rec.usn || "N/A");
+    const safeSubject = escapeHtml(rec.subject || "General Lecture");
+    const safeStatus = escapeHtml(rec.status || "Present");
+    const safeId = escapeHtml(rec.id);
+    const faceText = rec.faceMatch !== undefined && rec.faceMatch !== null ? `Match ${escapeHtml(rec.faceMatch)}%` : "Biometrics";
 
     html += `
       <tr>
@@ -120,25 +198,123 @@ export function renderAdminAttendanceTable(records) {
             <div class="user-avatar-small" style="background: ${isPresent ? 'rgba(37, 99, 235, 0.2)' : 'rgba(239, 68, 68, 0.2)'}; color: ${isPresent ? '#60A5FA' : '#F87171'};">
               <i class="fas ${isPresent ? 'fa-user-check' : 'fa-user-xmark'}"></i>
             </div>
-            <strong>${rec.email || "Student"}</strong>
+            <div>
+              <strong>${safeName}</strong>
+              <div style="font-size:0.8rem; color:var(--text-dim);">${safeEmail}</div>
+            </div>
           </div>
         </td>
-        <td>${dateFormatted}</td>
+        <td><span class="brand-badge" style="font-size:0.8rem;">${safeUsn}</span></td>
+        <td>
+          <strong>${safeSubject}</strong><br/>
+          <small style="color:var(--text-muted);">${escapeHtml(dateFormatted)}</small>
+        </td>
         <td>
           <span class="status-badge ${statusBadgeClass}">
-            <i class="fas ${statusIcon}"></i> ${rec.status || "Present"}
+            <i class="fas ${statusIcon}"></i> ${safeStatus}
           </span>
         </td>
-        <td><i class="fas fa-map-marker-alt" style="color: ${isPresent ? '#34D399' : '#FB7185'};"></i> ${lat}, ${lng} ${rec.distanceFromClass ? `(${rec.distanceFromClass}m)` : ''}</td>
+        <td><i class="fas fa-satellite-dish" style="color: #60A5FA;"></i> ${lat}, ${lng}</td>
         <td>
           <span class="status-badge" style="background: rgba(96, 165, 250, 0.15); color: #60A5FA;">
-            <i class="fas fa-face-smile"></i> ${rec.faceMatch ? `Match ${rec.faceMatch}%` : 'Biometrics'}
+            <i class="fas fa-face-smile"></i> ${faceText}
           </span>
         </td>
         <td>
-          <button class="btn btn-outline btn-sm btn-danger" onclick="window.deleteAttendanceDoc('${rec.id}')" title="Delete record">
+          <button class="btn btn-outline btn-sm btn-danger admin-delete-att-btn" data-record-id="${safeId}" title="Delete record">
             <i class="fas fa-trash-can"></i>
           </button>
+        </td>
+      </tr>
+    `;
+  });
+
+  tbody.innerHTML = html;
+  tbody.querySelectorAll(".admin-delete-att-btn").forEach(btn => {
+    btn.addEventListener("click", () => window.deleteAttendanceDoc(btn.dataset.recordId));
+  });
+}
+
+// Render Defaulters List (<75% Attendance across held sessions + records)
+export function renderDefaultersTable(records, students, sessions = []) {
+  const tbody = document.getElementById("adminDefaultersTableBody");
+  if (!tbody) return;
+
+  const nowMs = Date.now();
+  const concludedSessions = sessions.filter(s => isSessionConcluded(s, nowMs));
+
+  const studentStats = students.map(st => {
+    const stuUsn = String(st.usn || st.id || "").toUpperCase();
+    const stuUid = st.uid || "";
+    const stuSem = String(st.semester || "").trim().toUpperCase();
+    const stuSec = String(st.section || "").trim().toUpperCase();
+
+    let total = 0;
+    let present = 0;
+    const recordedSessionIds = new Set();
+
+    records.forEach(r => {
+      const matchUid = stuUid && r.userId === stuUid;
+      const matchUsn = stuUsn && String(r.usn || "").toUpperCase() === stuUsn;
+      if (!matchUid && !matchUsn) return;
+
+      total++;
+      if (r.status === "Present" || r.status === "Late" || r.status === "On-Duty (OD)") {
+        present++;
+      }
+      if (r.sessionId) recordedSessionIds.add(r.sessionId);
+    });
+
+    // Count concluded sessions for this student's semester & section that they missed (absences)
+    concludedSessions.forEach(sess => {
+      if (recordedSessionIds.has(sess.id)) return;
+      const sessSem = String(sess.semester || "").trim().toUpperCase();
+      const sessSec = String(sess.section || "").trim().toUpperCase();
+      if (sessSem === stuSem && sessSec === stuSec) {
+        total++;
+      }
+    });
+
+    return {
+      name: st.studentName || st.id,
+      usn: st.usn || st.id,
+      email: st.email || "",
+      dept: st.department || "CSE",
+      total,
+      present
+    };
+  });
+
+  const defaulters = studentStats.filter(s => {
+    if (s.total === 0) return false;
+    const pct = (s.present / s.total) * 100;
+    return pct < 75;
+  });
+
+  const countBadge = document.getElementById("adminDefaultersCountBadge");
+  if (countBadge) countBadge.textContent = defaulters.length.toString();
+
+  if (defaulters.length === 0) {
+    tbody.innerHTML = `<tr><td colspan="6" style="text-align:center; color:#34D399; padding:2rem;"><i class="fas fa-circle-check"></i> No defaulters (&lt;75%) based on conducted sessions and attendance records.</td></tr>`;
+    return;
+  }
+
+  let html = "";
+  defaulters.forEach(d => {
+    const pct = d.total > 0 ? Math.round((d.present / d.total) * 100) : 0;
+    const needed = Math.ceil((0.75 * d.total - d.present) / 0.25);
+
+    html += `
+      <tr>
+        <td><strong>${escapeHtml(d.name)}</strong></td>
+        <td><span class="brand-badge">${escapeHtml(d.usn)}</span></td>
+        <td>${escapeHtml(d.dept)}</td>
+        <td>${d.present} / ${d.total} classes</td>
+        <td>
+          <span class="status-badge status-failed" style="font-weight:700;">${pct}%</span>
+        </td>
+        <td>
+          <span style="color:#FB7185; font-size:0.85rem;">Needs ${Math.max(1, needed)} consecutive attendances</span>
         </td>
       </tr>
     `;
@@ -167,14 +343,17 @@ export function filterAttendanceRecords() {
   const queryText = searchInput.value.toLowerCase().trim();
   const filtered = allAttendanceRecords.filter(rec => {
     const email = (rec.email || "").toLowerCase();
+    const name = (rec.studentName || "").toLowerCase();
+    const usn = (rec.usn || "").toLowerCase();
+    const subject = (rec.subject || "").toLowerCase();
     const status = (rec.status || "").toLowerCase();
-    return email.includes(queryText) || status.includes(queryText);
+    return email.includes(queryText) || name.includes(queryText) || usn.includes(queryText) || subject.includes(queryText) || status.includes(queryText);
   });
 
   renderAdminAttendanceTable(filtered);
 }
 
-// 2. Realtime Students Directory (With Delete Old User ID & Add New)
+// 2. Realtime Students Directory
 export function listenToAdminStudents() {
   if (adminStudentsUnsubscribe) adminStudentsUnsubscribe();
 
@@ -188,44 +367,77 @@ export function listenToAdminStudents() {
 
     if (totalStudentsEl) totalStudentsEl.textContent = allStudentsList.length.toString();
 
-    updateDepartmentChart(allStudentsList);
+    refreshAdminAnalytics();
 
     if (studentTbody) {
       if (allStudentsList.length === 0) {
-        studentTbody.innerHTML = `<tr><td colspan="7" style="text-align: center; color: var(--text-dim); padding: 2.5rem;">No registered students found. Click "Add New Student" to create one.</td></tr>`;
+        studentTbody.innerHTML = `<tr><td colspan="7" style="text-align: center; color: var(--text-dim); padding: 2.5rem;">No registered students found.</td></tr>`;
         return;
       }
 
       let html = "";
       allStudentsList.forEach(st => {
-        const hasPhoto = !!st.photoDataUrl;
+        const photoUrl = safeImageUrl(st.photoDataUrl);
+        const hasPhoto = !!photoUrl;
+        const isLocked = hasPhoto && st.faceIdLocked !== false;
+        const safeId = escapeHtml(st.id);
+        const safeName = escapeHtml(st.studentName || "N/A");
+        const safeDisplayName = escapeHtml(st.studentName || st.usn || st.id);
+        const safeEmail = escapeHtml(st.email || "");
+        const safeUsn = escapeHtml(st.usn || st.id);
+        const safeDept = escapeHtml(st.department || "General");
+        const safeSem = escapeHtml(st.semester || "1");
+        const safeSec = escapeHtml(st.section || "A");
+        const safeCollege = escapeHtml(st.collegeName || "Main Campus");
 
         html += `
           <tr>
             <td>
               <div style="display: flex; align-items: center; gap: 12px;">
                 <div class="user-avatar-small">
-                  ${hasPhoto ? `<img src="${st.photoDataUrl}" alt="Face" />` : `<i class="fas fa-user-graduate"></i>`}
+                  ${hasPhoto ? `<img src="${photoUrl}" alt="Face" />` : `<i class="fas fa-user-graduate"></i>`}
                 </div>
                 <div>
-                  <div style="font-weight: 700;">${st.studentName || "N/A"}</div>
-                  <div style="font-size: 0.8rem; color: var(--text-dim);">${st.email || ""}</div>
+                  <div style="font-weight: 700;">${safeName}</div>
+                  <div style="font-size: 0.8rem; color: var(--text-dim);">${safeEmail}</div>
                 </div>
               </div>
             </td>
-            <td><span class="brand-badge" style="font-size: 0.8rem;">${st.usn || st.id}</span></td>
-            <td>${st.department || "General"}</td>
-            <td>Sem ${st.semester || "1"} (${st.section || "A"})</td>
-            <td>${st.collegeName || "Main Campus"}</td>
+            <td><span class="brand-badge" style="font-size: 0.8rem;">${safeUsn}</span></td>
+            <td>${safeDept}</td>
+            <td>Sem ${safeSem} (${safeSec})</td>
+            <td>${safeCollege}</td>
             <td>
-              <span class="status-badge status-present">
-                <i class="fas fa-shield-check"></i> ${hasPhoto ? 'Face Enrolled' : 'Active'}
-              </span>
+              ${isLocked ? `
+                <span class="status-badge" style="background: rgba(16, 185, 129, 0.15); color: #34D399; border: 1px solid rgba(16, 185, 129, 0.35); font-size: 0.78rem;">
+                  <i class="fas fa-lock"></i> Locked
+                </span>
+              ` : hasPhoto ? `
+                <span class="status-badge" style="background: rgba(56, 189, 248, 0.15); color: #38BDF8; border: 1px solid rgba(56, 189, 248, 0.35); font-size: 0.78rem;">
+                  <i class="fas fa-circle-check"></i> Enrolled
+                </span>
+              ` : `
+                <span class="status-badge" style="background: rgba(245, 158, 11, 0.15); color: #F59E0B; border: 1px solid rgba(245, 158, 11, 0.35); font-size: 0.78rem;">
+                  <i class="fas fa-circle-exclamation"></i> Not Enrolled
+                </span>
+              `}
             </td>
             <td>
-              <div style="display: flex; gap: 8px;">
-                <button class="btn btn-outline btn-sm btn-danger" onclick="window.deleteStudentProfile('${st.id}')" title="Delete old User ID">
-                  <i class="fas fa-trash-can"></i> Remove ID
+              <div style="display: flex; gap: 6px; align-items: center; flex-wrap: wrap;">
+                ${hasPhoto ? `
+                  <button class="btn btn-outline btn-sm admin-reset-face-btn" style="border-color: #F59E0B; color: #F59E0B; padding: 4px 8px; font-size: 0.75rem;" data-student-id="${safeId}" data-student-name="${safeDisplayName}" title="Reset & Unlock Face ID (Allows student to re-setup)">
+                    <i class="fas fa-unlock"></i> Reset Face
+                  </button>
+                  <button class="btn btn-outline btn-sm admin-change-face-btn" style="border-color: #38BDF8; color: #38BDF8; padding: 4px 8px; font-size: 0.75rem;" data-student-id="${safeId}" data-student-name="${safeDisplayName}" title="Upload New Official Face Photo">
+                    <i class="fas fa-camera"></i> Change Photo
+                  </button>
+                ` : `
+                  <button class="btn btn-outline btn-sm admin-change-face-btn" style="border-color: #38BDF8; color: #38BDF8; padding: 4px 8px; font-size: 0.75rem;" data-student-id="${safeId}" data-student-name="${safeDisplayName}" title="Upload Official Face Photo for Student">
+                    <i class="fas fa-camera"></i> Upload Face
+                  </button>
+                `}
+                <button class="btn btn-outline btn-sm btn-danger admin-delete-student-btn" style="padding: 4px 8px; font-size: 0.75rem;" data-student-id="${safeId}" title="Delete Student Record">
+                  <i class="fas fa-trash-can"></i>
                 </button>
               </div>
             </td>
@@ -233,24 +445,188 @@ export function listenToAdminStudents() {
         `;
       });
       studentTbody.innerHTML = html;
+      studentTbody.querySelectorAll(".admin-reset-face-btn").forEach(btn => {
+        btn.addEventListener("click", () => window.adminResetStudentFace(btn.dataset.studentId, encodeURIComponent(btn.dataset.studentName)));
+      });
+      studentTbody.querySelectorAll(".admin-change-face-btn").forEach(btn => {
+        btn.addEventListener("click", () => window.adminPromptChangeFace(btn.dataset.studentId, encodeURIComponent(btn.dataset.studentName)));
+      });
+      studentTbody.querySelectorAll(".admin-delete-student-btn").forEach(btn => {
+        btn.addEventListener("click", () => window.deleteStudentProfile(btn.dataset.studentId));
+      });
     }
   });
 }
 
-// Global Delete Student Profile (Remove Old User ID)
-window.deleteStudentProfile = async function(usnKey) {
-  if (!confirm(`Are you sure you want to delete student profile [${usnKey}]? This removes the old user ID from the database.`)) return;
+// 3. Realtime Faculty Directory
+export function listenToAdminFaculty() {
+  if (adminFacultyUnsubscribe) adminFacultyUnsubscribe();
 
+  const facultyTbody = document.getElementById("adminFacultyTableBody");
+  const q = query(collection(db, "faculty"));
+
+  adminFacultyUnsubscribe = onSnapshot(q, (snapshot) => {
+    allFacultyList = snapshot.docs.map(d => ({ id: d.id, ...d.data() }));
+
+    if (!facultyTbody) return;
+
+    if (allFacultyList.length === 0) {
+      facultyTbody.innerHTML = `<tr><td colspan="5" style="text-align:center; color:var(--text-dim); padding:2rem;">No faculty profiles registered yet.</td></tr>`;
+      return;
+    }
+
+    let html = "";
+    allFacultyList.forEach(f => {
+      const safeName = escapeHtml(f.name || "Faculty");
+      const safeEmail = escapeHtml(f.email || "");
+      const safeFacId = escapeHtml(f.facultyId || f.id);
+      const safeDept = escapeHtml(f.department || "CSE");
+      const safeDesig = escapeHtml(f.designation || "Faculty");
+      const safeDocId = escapeHtml(f.id);
+
+      html += `
+        <tr>
+          <td>
+            <div style="display:flex; align-items:center; gap:10px;">
+              <div class="user-avatar-small"><i class="fas fa-chalkboard-user"></i></div>
+              <div>
+                <strong>${safeName}</strong>
+                <div style="font-size:0.8rem; color:var(--text-dim);">${safeEmail}</div>
+              </div>
+            </div>
+          </td>
+          <td><span class="brand-badge">${safeFacId}</span></td>
+          <td>${safeDept}</td>
+          <td>${safeDesig}</td>
+          <td>
+            <button class="btn btn-outline btn-sm btn-danger admin-delete-faculty-btn" data-faculty-id="${safeDocId}">
+              <i class="fas fa-trash-can"></i>
+            </button>
+          </td>
+        </tr>
+      `;
+    });
+    facultyTbody.innerHTML = html;
+    facultyTbody.querySelectorAll(".admin-delete-faculty-btn").forEach(btn => {
+      btn.addEventListener("click", () => window.deleteFacultyProfile(btn.dataset.facultyId));
+    });
+  });
+}
+
+// Global Delete Student & Faculty Profiles
+window.deleteStudentProfile = async function(usnKey) {
+  if (!confirm(`Delete student profile [${usnKey}]?`)) return;
   try {
+    const stu = allStudentsList.find(s => s.id === usnKey);
     await deleteDoc(doc(db, "students", usnKey));
-    showToast(`Student profile [${usnKey}] removed successfully!`, "info");
-    playSoundFeedback("error");
+    if (stu?.uid) {
+      await deleteDoc(doc(db, "users", stu.uid));
+    }
+    showToast(`Student [${usnKey}] removed.`, "info");
   } catch (e) {
-    showToast("Failed to delete student: " + e.message, "error");
+    showToast("Error: " + e.message, "error");
   }
 };
 
-// 3. Realtime Class Schedules
+window.deleteFacultyProfile = async function(facId) {
+  if (!confirm(`Delete faculty [${facId}]?`)) return;
+  try {
+    const fac = allFacultyList.find(f => f.id === facId);
+    await deleteDoc(doc(db, "faculty", facId));
+    if (fac?.uid) {
+      await deleteDoc(doc(db, "users", fac.uid));
+    }
+    showToast(`Faculty [${facId}] removed.`, "info");
+  } catch (e) {
+    showToast("Error: " + e.message, "error");
+  }
+};
+
+// Admin Action: Reset & Unlock a Student's Face ID
+window.adminResetStudentFace = async function(studentId, encodedName) {
+  const name = decodeURIComponent(encodedName);
+  const confirmed = confirm(
+    `Reset & Unlock Face ID for:\n${name} (${studentId})?\n\nThis will remove their currently registered biometric photo and unlock their account. The student will be allowed to setup a new official Face ID on their next login.`
+  );
+  if (!confirmed) return;
+
+  try {
+    await updateDoc(doc(db, "students", studentId), {
+      photoDataUrl: "",
+      faceIdLocked: false,
+      faceResetAt: serverTimestamp(),
+      faceResetBy: currentUser?.email || "Admin"
+    });
+    showToast(`Face ID for ${name} [${studentId}] unlocked & reset successfully.`, "success");
+    playSoundFeedback("success");
+  } catch (e) {
+    showToast("Error resetting Face ID: " + e.message, "error");
+  }
+};
+
+// Admin Action: Change / Upload New Face Photo for Student
+window.adminPromptChangeFace = function(studentId, encodedName) {
+  const name = decodeURIComponent(encodedName);
+  
+  let fileInput = document.getElementById("adminFacePhotoPicker");
+  if (!fileInput) {
+    fileInput = document.createElement("input");
+    fileInput.type = "file";
+    fileInput.id = "adminFacePhotoPicker";
+    fileInput.accept = "image/*";
+    fileInput.style.display = "none";
+    document.body.appendChild(fileInput);
+  }
+
+  fileInput.value = "";
+  fileInput.onchange = async (e) => {
+    const file = e.target.files && e.target.files[0];
+    if (!file) return;
+
+    if (!file.type.startsWith("image/")) {
+      showToast("Please select a valid image file (JPG or PNG).", "error");
+      return;
+    }
+
+    showToast(`Processing photo for ${name}...`, "info");
+
+    const reader = new FileReader();
+    reader.onload = (ev) => {
+      const img = new Image();
+      img.onload = async () => {
+        try {
+          const canvas = document.createElement("canvas");
+          canvas.width = 400;
+          canvas.height = 400;
+          const ctx = canvas.getContext("2d");
+          const minSide = Math.min(img.width, img.height);
+          const sx = (img.width - minSide) / 2;
+          const sy = (img.height - minSide) / 2;
+          ctx.drawImage(img, sx, sy, minSide, minSide, 0, 0, 400, 400);
+          const resizedDataUrl = canvas.toDataURL("image/jpeg", 0.90);
+
+          await updateDoc(doc(db, "students", studentId), {
+            photoDataUrl: resizedDataUrl,
+            faceIdLocked: true,
+            faceUpdatedAt: serverTimestamp(),
+            faceUpdatedBy: currentUser?.email || "Admin"
+          });
+
+          showToast(`Official Face ID for ${name} (${studentId}) updated and locked by Admin!`, "success");
+          playSoundFeedback("success");
+        } catch (err) {
+          showToast("Failed to save Face ID: " + err.message, "error");
+        }
+      };
+      img.src = ev.target.result;
+    };
+    reader.readAsDataURL(file);
+  };
+
+  fileInput.click();
+};
+
+// 4. Realtime Class Schedules
 export function listenToAdminSchedules() {
   if (adminSchedulesUnsubscribe) adminSchedulesUnsubscribe();
 
@@ -279,24 +655,25 @@ export function listenToAdminSchedules() {
 
     let html = "";
     schedules.forEach(s => {
+      const safeId = escapeHtml(s.id);
       html += `
         <div class="schedule-card">
           <div style="display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 0.75rem;">
-            <h4 style="font-size: 1.15rem; color: #F8FAFC;">${s.subject || "Course"}</h4>
+            <h4 style="font-size: 1.15rem; color: #F8FAFC;">${escapeHtml(s.subject || "Course")}</h4>
             <span class="brand-badge" style="background: rgba(245, 158, 11, 0.2); color: #FBBF24; border-color: rgba(245, 158, 11, 0.4);">
-              ${s.day || "All Days"}
+              ${escapeHtml(s.day || "All Days")}
             </span>
           </div>
           <div style="font-size: 0.9rem; color: var(--text-secondary); margin-bottom: 0.5rem;">
-            <i class="fas fa-clock" style="color: #60A5FA; width: 18px;"></i> ${s.startTime || "09:00 AM"} - ${s.endTime || "10:00 AM"}
+            <i class="fas fa-clock" style="color: #60A5FA; width: 18px;"></i> ${escapeHtml(s.startTime || "09:00 AM")} - ${escapeHtml(s.endTime || "10:00 AM")}
           </div>
           <div style="font-size: 0.9rem; color: var(--text-secondary); margin-bottom: 0.5rem;">
-            <i class="fas fa-user-tie" style="color: #C084FC; width: 18px;"></i> ${s.faculty || "Faculty Instructor"}
+            <i class="fas fa-user-tie" style="color: #C084FC; width: 18px;"></i> ${escapeHtml(s.faculty || "Faculty Instructor")}
           </div>
           <div style="font-size: 0.9rem; color: var(--text-muted); margin-bottom: 1rem;">
-            <i class="fas fa-door-open" style="color: #34D399; width: 18px;"></i> Room: ${s.room || "101"} • Sem ${s.semester || "1"} (${s.section || "A"})
+            <i class="fas fa-door-open" style="color: #34D399; width: 18px;"></i> Room: ${escapeHtml(s.room || "101")} • Sem ${escapeHtml(s.semester || "1")} (${escapeHtml(s.section || "A")})
           </div>
-          <button class="btn btn-outline btn-sm btn-danger" style="width: 100%;" onclick="window.deleteClassSchedule('${s.id}')">
+          <button class="btn btn-outline btn-sm btn-danger admin-delete-schedule-btn" style="width: 100%;" data-schedule-id="${safeId}">
             <i class="fas fa-trash-can"></i> Delete Schedule
           </button>
         </div>
@@ -304,6 +681,9 @@ export function listenToAdminSchedules() {
     });
 
     gridContainer.innerHTML = html;
+    gridContainer.querySelectorAll(".admin-delete-schedule-btn").forEach(btn => {
+      btn.addEventListener("click", () => window.deleteClassSchedule(btn.dataset.scheduleId));
+    });
   });
 }
 
@@ -347,6 +727,29 @@ export async function openAddStudentModal() {
   const modal = document.getElementById("addStudentModal");
   if (modal) modal.classList.add("active");
   studentRegPhoto = null;
+
+  const video = document.getElementById("regStudentVideo");
+  const preview = document.getElementById("regStudentPreview");
+  const placeholder = document.getElementById("regStudentPlaceholder");
+  const startBtn = document.getElementById("regStartCamBtn");
+  const snapBtn = document.getElementById("regSnapBtn");
+  const clearBtn = document.getElementById("regClearPhotoBtn");
+  const fileInput = document.getElementById("regStudentFileInput");
+  const statusText = document.getElementById("regPhotoStatusText");
+
+  if (video) video.style.display = "none";
+  if (preview) { preview.style.display = "none"; preview.src = ""; }
+  if (placeholder) placeholder.style.display = "block";
+  if (startBtn) startBtn.style.display = "inline-flex";
+  if (snapBtn) snapBtn.style.display = "none";
+  if (clearBtn) clearBtn.style.display = "none";
+  if (fileInput) fileInput.value = "";
+  if (statusText) statusText.innerHTML = "Upload a clear portrait (JPG/PNG). This will be locked as the student's Face ID.";
+
+  if (regCamStream) {
+    regCamStream.getTracks().forEach(t => t.stop());
+    regCamStream = null;
+  }
 }
 
 export function closeAddStudentModal() {
@@ -358,15 +761,104 @@ export function closeAddStudentModal() {
   }
 }
 
+// Handle Student Photo File Upload (Direct from computer/phone)
+export function handleStudentPhotoUpload(file) {
+  if (!file) return;
+  if (!file.type.startsWith("image/")) {
+    showToast("Please select a valid image file (JPEG, PNG, WebP).", "error");
+    return;
+  }
+
+  const reader = new FileReader();
+  reader.onload = (e) => {
+    const img = new Image();
+    img.onload = () => {
+      const canvas = document.getElementById("regStudentCanvas") || document.createElement("canvas");
+      canvas.width = 400;
+      canvas.height = 400;
+      const ctx = canvas.getContext("2d");
+      const minSide = Math.min(img.width, img.height);
+      const sx = (img.width - minSide) / 2;
+      const sy = (img.height - minSide) / 2;
+      ctx.drawImage(img, sx, sy, minSide, minSide, 0, 0, 400, 400);
+
+      studentRegPhoto = canvas.toDataURL("image/jpeg", 0.90);
+
+      const preview = document.getElementById("regStudentPreview");
+      const placeholder = document.getElementById("regStudentPlaceholder");
+      const video = document.getElementById("regStudentVideo");
+      const clearBtn = document.getElementById("regClearPhotoBtn");
+      const snapBtn = document.getElementById("regSnapBtn");
+      const startBtn = document.getElementById("regStartCamBtn");
+      const statusText = document.getElementById("regPhotoStatusText");
+
+      if (video) video.style.display = "none";
+      if (placeholder) placeholder.style.display = "none";
+      if (preview) {
+        preview.src = studentRegPhoto;
+        preview.style.display = "block";
+      }
+      if (clearBtn) clearBtn.style.display = "inline-flex";
+      if (snapBtn) snapBtn.style.display = "none";
+      if (startBtn) startBtn.style.display = "inline-flex";
+
+      if (statusText) {
+        statusText.innerHTML = `<span style="color: #34D399;"><i class="fas fa-circle-check"></i> Photo uploaded successfully (Face ID ready)</span>`;
+      }
+
+      if (regCamStream) {
+        regCamStream.getTracks().forEach(t => t.stop());
+        regCamStream = null;
+      }
+
+      showToast("Student photo uploaded and processed successfully!", "success");
+      playSoundFeedback("success");
+    };
+    img.src = e.target.result;
+  };
+  reader.readAsDataURL(file);
+}
+
+// Clear / Remove Uploaded Photo
+export function clearStudentRegPhoto() {
+  studentRegPhoto = null;
+  const preview = document.getElementById("regStudentPreview");
+  const placeholder = document.getElementById("regStudentPlaceholder");
+  const video = document.getElementById("regStudentVideo");
+  const clearBtn = document.getElementById("regClearPhotoBtn");
+  const snapBtn = document.getElementById("regSnapBtn");
+  const startBtn = document.getElementById("regStartCamBtn");
+  const fileInput = document.getElementById("regStudentFileInput");
+  const statusText = document.getElementById("regPhotoStatusText");
+
+  if (video) video.style.display = "none";
+  if (preview) { preview.style.display = "none"; preview.src = ""; }
+  if (placeholder) placeholder.style.display = "block";
+  if (clearBtn) clearBtn.style.display = "none";
+  if (snapBtn) snapBtn.style.display = "none";
+  if (startBtn) startBtn.style.display = "inline-flex";
+  if (fileInput) fileInput.value = "";
+  if (statusText) statusText.innerHTML = "Upload a clear portrait (JPG/PNG). This will be locked as the student's Face ID.";
+
+  if (regCamStream) {
+    regCamStream.getTracks().forEach(t => t.stop());
+    regCamStream = null;
+  }
+}
+
 export async function startStudentCamera() {
   const video = document.getElementById("regStudentVideo");
   const snapBtn = document.getElementById("regSnapBtn");
   const startBtn = document.getElementById("regStartCamBtn");
+  const placeholder = document.getElementById("regStudentPlaceholder");
+  const preview = document.getElementById("regStudentPreview");
 
   try {
     regCamStream = await navigator.mediaDevices.getUserMedia({
       video: { width: 400, height: 400, facingMode: "user" }
     });
+    if (placeholder) placeholder.style.display = "none";
+    if (preview) preview.style.display = "none";
     if (video) {
       video.srcObject = regCamStream;
       video.style.display = "block";
@@ -384,6 +876,9 @@ export function captureStudentRegPhoto() {
   const canvas = document.getElementById("regStudentCanvas");
   const preview = document.getElementById("regStudentPreview");
   const snapBtn = document.getElementById("regSnapBtn");
+  const clearBtn = document.getElementById("regClearPhotoBtn");
+  const startBtn = document.getElementById("regStartCamBtn");
+  const statusText = document.getElementById("regPhotoStatusText");
 
   if (!video || !canvas) return;
 
@@ -406,6 +901,12 @@ export function captureStudentRegPhoto() {
   }
   if (video) video.style.display = "none";
   if (snapBtn) snapBtn.style.display = "none";
+  if (startBtn) startBtn.style.display = "inline-flex";
+  if (clearBtn) clearBtn.style.display = "inline-flex";
+
+  if (statusText) {
+    statusText.innerHTML = `<span style="color: #34D399;"><i class="fas fa-circle-check"></i> Face captured via webcam</span>`;
+  }
 
   if (regCamStream) {
     regCamStream.getTracks().forEach(t => t.stop());
@@ -416,42 +917,63 @@ export function captureStudentRegPhoto() {
 }
 
 export async function saveNewStudent(studentData) {
-  if (!studentData.name || !studentData.usn || !studentData.email || !studentData.department) {
-    showToast("Please fill all required student details.", "error");
-    return false;
-  }
-
-  const usnKey = studentData.usn.toUpperCase().trim();
-
-  try {
-    await setDoc(doc(db, "students", usnKey), {
-      studentName: studentData.name,
-      usn: usnKey,
-      email: studentData.email.trim(),
-      department: studentData.department,
-      semester: studentData.semester || "1",
-      section: studentData.section || "A",
-      collegeName: studentData.college || "Smart Attendance University",
-      photoDataUrl: studentRegPhoto || "",
-      createdAt: serverTimestamp()
-    });
-
-    showToast(`New student ${studentData.name} (${usnKey}) registered!`, "success");
+  const success = await adminCreateStudentAccount(studentData, studentRegPhoto || "");
+  if (success) {
     closeAddStudentModal();
-    return true;
-  } catch (error) {
-    showToast("Failed to register student: " + error.message, "error");
-    return false;
   }
+  return success;
+}
+
+// ============================================================
+// ADD NEW FACULTY MODAL (ADMIN ONLY)
+// ============================================================
+
+export function openAddFacultyModal() {
+  const modal = document.getElementById("addFacultyModal");
+  if (modal) modal.classList.add("active");
+}
+
+export function closeAddFacultyModal() {
+  const modal = document.getElementById("addFacultyModal");
+  if (modal) modal.classList.remove("active");
+}
+
+export async function saveNewFaculty(facultyData) {
+  const success = await adminCreateFacultyAccount(facultyData);
+  if (success) {
+    closeAddFacultyModal();
+  }
+  return success;
 }
 
 // ============================================================
 // ADMIN LIVE LOCATION MAP & GEOFENCE CALIBRATION
 // ============================================================
 
-export function initAdminLocationMap() {
+export async function initAdminLocationMap() {
   const mapContainer = document.getElementById("adminLeafletMap");
   if (!mapContainer || typeof L === "undefined") return;
+
+  await loadClassroomConfig();
+
+  // Populate form fields
+  const nameIn = document.getElementById("adminGeofenceName");
+  const latIn = document.getElementById("adminGeofenceLat");
+  const lngIn = document.getElementById("adminGeofenceLng");
+  const radIn = document.getElementById("adminGeofenceRadius");
+  const badgeEl = document.getElementById("adminActiveGeofenceBadge");
+
+  if (nameIn) nameIn.value = CLASSROOM_CONFIG.name || "Classroom 101 - Main Academic Block";
+  if (latIn) latIn.value = CLASSROOM_CONFIG.lat.toFixed(6);
+  if (lngIn) lngIn.value = CLASSROOM_CONFIG.lng.toFixed(6);
+  if (radIn) radIn.value = CLASSROOM_CONFIG.radiusMeters || 120;
+
+  if (badgeEl) {
+    badgeEl.innerHTML = `<i class="fas fa-circle-check"></i> Active Radius: ${escapeHtml(CLASSROOM_CONFIG.radiusMeters)}m`;
+    badgeEl.style.background = "rgba(16, 185, 129, 0.15)";
+    badgeEl.style.color = "#34D399";
+    badgeEl.style.borderColor = "rgba(16, 185, 129, 0.3)";
+  }
 
   if (!adminMap) {
     adminMap = L.map("adminLeafletMap").setView([CLASSROOM_CONFIG.lat, CLASSROOM_CONFIG.lng], 15);
@@ -459,15 +981,20 @@ export function initAdminLocationMap() {
     L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
       attribution: "&copy; OpenStreetMap contributors"
     }).addTo(adminMap);
-
-    // Classroom Boundary
-    L.circle([CLASSROOM_CONFIG.lat, CLASSROOM_CONFIG.lng], {
-      color: "#2563EB",
-      fillColor: "#3B82F6",
-      fillOpacity: 0.2,
-      radius: CLASSROOM_CONFIG.radiusMeters
-    }).addTo(adminMap).bindPopup("<b>Smart Attendance Classroom Geofence Zone</b>");
+  } else {
+    adminMap.setView([CLASSROOM_CONFIG.lat, CLASSROOM_CONFIG.lng], 15);
   }
+
+  if (adminGeofenceCircle) {
+    adminGeofenceCircle.remove();
+  }
+
+  adminGeofenceCircle = L.circle([CLASSROOM_CONFIG.lat, CLASSROOM_CONFIG.lng], {
+    color: "#2563EB",
+    fillColor: "#3B82F6",
+    fillOpacity: 0.2,
+    radius: CLASSROOM_CONFIG.radiusMeters
+  }).addTo(adminMap).bindPopup(`<b>${escapeHtml(CLASSROOM_CONFIG.name)}</b><br/>Max Radius: ${escapeHtml(CLASSROOM_CONFIG.radiusMeters)}m`);
 
   updateAdminMapPins(allAttendanceRecords);
 }
@@ -488,32 +1015,104 @@ function updateAdminMapPins(records) {
         .addTo(adminMap)
         .bindPopup(`
           <div style="font-family: inherit; min-width: 150px;">
-            <b style="color: #2563EB;">${rec.email}</b><br/>
-            <span>Status: <b style="color: ${isPresent ? '#10B981' : '#EF4444'};">${rec.status}</b></span><br/>
-            <small style="color: #64748B;">Time: ${timeText}</small>
+            <b style="color: #2563EB;">${escapeHtml(rec.studentName || rec.email)}</b><br/>
+            <span>Subject: <b>${escapeHtml(rec.subject || "Course")}</b></span><br/>
+            <span>Status: <b style="color: ${isPresent ? '#10B981' : '#EF4444'};">${escapeHtml(rec.status)}</b></span><br/>
+            <small style="color: #64748B;">Time: ${escapeHtml(timeText)}</small>
           </div>
         `);
     }
   });
 }
 
-// Calibrate Classroom Geofence to Current GPS
+// Calibrate Classroom Geofence to Current Admin GPS
 export function calibrateClassroomLocation() {
   if (!navigator.geolocation) {
-    showToast("Geolocation not supported.", "error");
+    showToast("Geolocation not supported by your browser.", "error");
     return;
   }
 
-  navigator.geolocation.getCurrentPosition((pos) => {
-    CLASSROOM_CONFIG.lat = pos.coords.latitude;
-    CLASSROOM_CONFIG.lng = pos.coords.longitude;
-    showToast(`Classroom Radar calibrated to current GPS: [${pos.coords.latitude.toFixed(5)}, ${pos.coords.longitude.toFixed(5)}]`, "success");
-    if (adminMap) {
-      adminMap.setView([CLASSROOM_CONFIG.lat, CLASSROOM_CONFIG.lng], 16);
+  showToast("Acquiring GPS fix from your device...", "info");
+
+  navigator.geolocation.getCurrentPosition(async (pos) => {
+    const newLat = parseFloat(pos.coords.latitude.toFixed(6));
+    const newLng = parseFloat(pos.coords.longitude.toFixed(6));
+
+    const latIn = document.getElementById("adminGeofenceLat");
+    const lngIn = document.getElementById("adminGeofenceLng");
+    if (latIn) latIn.value = newLat.toFixed(6);
+    if (lngIn) lngIn.value = newLng.toFixed(6);
+
+    const saved = await updateClassroomConfig({ lat: newLat, lng: newLng });
+    if (!saved) {
+      showToast("Failed to save calibrated classroom location to Firestore.", "error");
+      return;
     }
+
+    if (adminMap) {
+      adminMap.setView([newLat, newLng], 16);
+      if (adminGeofenceCircle) {
+        adminGeofenceCircle.setLatLng([newLat, newLng]);
+      }
+    }
+
+    showToast(`Classroom Radar calibrated & saved to Firestore: [${newLat}, ${newLng}]`, "success");
   }, (err) => {
     showToast("Could not get current location: " + err.message, "error");
-  }, { enableHighAccuracy: true });
+  }, { enableHighAccuracy: true, timeout: 10000 });
+}
+
+// Save Geofence Form Settings
+export async function saveGeofenceSettings(e) {
+  if (e && e.preventDefault) e.preventDefault();
+
+  const name = document.getElementById("adminGeofenceName")?.value.trim() || "Classroom 101";
+  const lat = parseFloat(document.getElementById("adminGeofenceLat")?.value);
+  const lng = parseFloat(document.getElementById("adminGeofenceLng")?.value);
+  const radiusMeters = parseInt(document.getElementById("adminGeofenceRadius")?.value, 10);
+
+  if (isNaN(lat) || lat < -90 || lat > 90) {
+    showToast("Please enter a valid Latitude between -90 and 90.", "error");
+    return;
+  }
+  if (isNaN(lng) || lng < -180 || lng > 180) {
+    showToast("Please enter a valid Longitude between -180 and 180.", "error");
+    return;
+  }
+  if (isNaN(radiusMeters) || radiusMeters < 5) {
+    showToast("Please enter a valid Radius (minimum 5 meters).", "error");
+    return;
+  }
+
+  const saved = await updateClassroomConfig({ lat, lng, radiusMeters, name });
+  if (!saved) {
+    showToast("Failed to save geofence settings to Firestore.", "error");
+    return;
+  }
+
+  // Refresh admin map display
+  await initAdminLocationMap();
+
+  showToast(`Geofence saved to Firestore! Coordinates: [${lat.toFixed(5)}, ${lng.toFixed(5)}], Radius: ${radiusMeters}m`, "success");
+}
+
+// Reset Geofence Settings to Campus Default
+export async function resetGeofenceSettings() {
+  const defaultSettings = {
+    lat: 12.734404,
+    lng: 77.293375,
+    radiusMeters: 120,
+    name: "Classroom 101 - Main Academic Block"
+  };
+
+  const saved = await updateClassroomConfig(defaultSettings);
+  if (!saved) {
+    showToast("Failed to reset geofence settings in Firestore.", "error");
+    return;
+  }
+  await initAdminLocationMap();
+
+  showToast("Geofence settings reset to campus default (12.734404, 77.293375).", "info");
 }
 
 // ============================================================
@@ -521,7 +1120,6 @@ export function calibrateClassroomLocation() {
 // ============================================================
 
 export function initAnalyticsCharts() {
-  // Line Chart
   const lineCtx = document.getElementById("attendanceChart");
   if (lineCtx && typeof Chart !== "undefined") {
     if (analyticsLineChart) analyticsLineChart.destroy();
@@ -529,11 +1127,11 @@ export function initAnalyticsCharts() {
     analyticsLineChart = new Chart(lineCtx, {
       type: "line",
       data: {
-        labels: ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat"],
+        labels: [],
         datasets: [
           {
             label: "Attendance Rate (%)",
-            data: [94, 98, 92, 96, 95, 99],
+            data: [],
             borderColor: "#3B82F6",
             backgroundColor: "rgba(59, 130, 246, 0.15)",
             borderWidth: 3,
@@ -552,13 +1150,12 @@ export function initAnalyticsCharts() {
         },
         scales: {
           x: { ticks: { color: "#94A3B8" }, grid: { color: "rgba(255,255,255,0.05)" } },
-          y: { ticks: { color: "#94A3B8" }, grid: { color: "rgba(255,255,255,0.05)" }, min: 50, max: 100 }
+          y: { ticks: { color: "#94A3B8" }, grid: { color: "rgba(255,255,255,0.05)" }, min: 0, max: 100 }
         }
       }
     });
   }
 
-  // Department Doughnut Chart
   const doughnutCtx = document.getElementById("departmentChart");
   if (doughnutCtx && typeof Chart !== "undefined") {
     if (departmentDoughnutChart) departmentDoughnutChart.destroy();
@@ -566,10 +1163,10 @@ export function initAnalyticsCharts() {
     departmentDoughnutChart = new Chart(doughnutCtx, {
       type: "doughnut",
       data: {
-        labels: ["CSE", "ISE", "ECE", "AIML", "Mech"],
+        labels: ["No Students"],
         datasets: [
           {
-            data: [45, 25, 15, 10, 5],
+            data: [0],
             backgroundColor: ["#3B82F6", "#8B5CF6", "#10B981", "#F59E0B", "#F43F5E"],
             borderWidth: 0
           }
@@ -584,10 +1181,56 @@ export function initAnalyticsCharts() {
       }
     });
   }
+
+  updateLineChartData(allAttendanceRecords, allSessionsList, allStudentsList);
+  updateDepartmentChart(allStudentsList);
 }
 
-function updateLineChartData(records) {
+function updateLineChartData(records, sessions = [], students = []) {
   if (!analyticsLineChart) return;
+
+  const nowMs = Date.now();
+  const labels = [];
+  const data = [];
+
+  for (let offset = 5; offset >= 0; offset--) {
+    const dayDate = new Date();
+    dayDate.setDate(dayDate.getDate() - offset);
+    const dayKey = getLocalDateKey(dayDate);
+    labels.push(dayDate.toLocaleDateString([], { weekday: "short", day: "numeric" }));
+
+    const dayRecords = records.filter(r => r.date && r.date.toDate && getLocalDateKey(r.date.toDate()) === dayKey);
+    const attendedCount = dayRecords.filter(r =>
+      r.status === "Present" || r.status === "Late" || r.status === "On-Duty (OD)"
+    ).length;
+
+    const daySessions = sessions.filter(s => {
+      const sd = getSessionStartDate(s);
+      return sd && getLocalDateKey(sd) === dayKey && (isSessionConcluded(s, nowMs) || dayRecords.some(r => r.sessionId === s.id));
+    });
+
+    let expectedCount = 0;
+    daySessions.forEach(sess => {
+      const sessSem = String(sess.semester || "").trim().toUpperCase();
+      const sessSec = String(sess.section || "").trim().toUpperCase();
+      const matchingStudents = students.filter(st =>
+        String(st.semester || "").trim().toUpperCase() === sessSem &&
+        String(st.section || "").trim().toUpperCase() === sessSec
+      ).length;
+      expectedCount += matchingStudents;
+    });
+
+    // Include records not tied to a counted session so manually overridden/legacy records also count
+    const extraRecords = dayRecords.filter(r => !r.sessionId || !daySessions.some(s => s.id === r.sessionId)).length;
+    expectedCount += extraRecords;
+
+    const rate = expectedCount > 0 ? Math.min(100, Math.round((attendedCount / expectedCount) * 100)) : 0;
+    data.push(rate);
+  }
+
+  analyticsLineChart.data.labels = labels;
+  analyticsLineChart.data.datasets[0].data = data;
+  analyticsLineChart.update();
 }
 
 function updateDepartmentChart(students) {
@@ -595,7 +1238,7 @@ function updateDepartmentChart(students) {
 
   const counts = {};
   students.forEach(st => {
-    const dept = (st.department || "General").toUpperCase();
+    const dept = (st.department || "General").trim().toUpperCase();
     counts[dept] = (counts[dept] || 0) + 1;
   });
 
@@ -605,13 +1248,88 @@ function updateDepartmentChart(students) {
   if (labels.length > 0) {
     departmentDoughnutChart.data.labels = labels;
     departmentDoughnutChart.data.datasets[0].data = data;
-    departmentDoughnutChart.update();
+  } else {
+    departmentDoughnutChart.data.labels = ["No Students"];
+    departmentDoughnutChart.data.datasets[0].data = [0];
   }
+  departmentDoughnutChart.update();
 }
 
 // ============================================================
-// EXPORT & PRINT REPORTS
+// EXECUTIVE PDF & CSV EXPORT GENERATOR
 // ============================================================
+
+export function exportAttendancePDF() {
+  if (allAttendanceRecords.length === 0) {
+    showToast("No attendance records to generate PDF.", "warning");
+    return;
+  }
+
+  try {
+    if (typeof window.jspdf === "undefined" && typeof jsPDF === "undefined") {
+      window.print();
+      return;
+    }
+
+    const { jsPDF } = window.jspdf || window;
+    const doc = new jsPDF();
+
+    // Enterprise Header
+    doc.setFillColor(37, 99, 235);
+    doc.rect(0, 0, 210, 24, "F");
+
+    doc.setTextColor(255, 255, 255);
+    doc.setFontSize(16);
+    doc.setFont("helvetica", "bold");
+    doc.text("SMART ATTENDANCE ENTERPRISE AUDIT REPORT", 14, 15);
+
+    doc.setFontSize(9);
+    doc.text(`Generated on: ${new Date().toLocaleString()} | Official Academic Record`, 14, 21);
+
+    // Summary Statistics
+    doc.setTextColor(30, 41, 59);
+    doc.setFontSize(10);
+    doc.setFont("helvetica", "bold");
+    doc.text(`Total Attendance Logs: ${allAttendanceRecords.length}`, 14, 34);
+    doc.text(`Enrolled Students: ${allStudentsList.length}`, 90, 34);
+    doc.text(`Security Verification: 128D Face Biometrics + GPS Radar`, 14, 40);
+
+    // Table Data
+    const headers = [["Student Name", "USN", "Subject", "Timestamp", "Status", "Biometric Match"]];
+    const data = allAttendanceRecords.slice(0, 50).map(rec => {
+      let dStr = "N/A";
+      if (rec.date && rec.date.toDate) {
+        dStr = rec.date.toDate().toLocaleDateString() + " " + rec.date.toDate().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      }
+      return [
+        rec.studentName || rec.email.split("@")[0],
+        rec.usn || "N/A",
+        rec.subject || "General",
+        dStr,
+        rec.status || "Present",
+        rec.faceMatch ? `${rec.faceMatch}%` : "Verified"
+      ];
+    });
+
+    if (doc.autoTable) {
+      doc.autoTable({
+        head: headers,
+        body: data,
+        startY: 46,
+        theme: "striped",
+        headStyles: { fillColor: [37, 99, 235], textColor: [255, 255, 255] },
+        styles: { fontSize: 8.5 }
+      });
+    }
+
+    doc.save(`smart_attendance_executive_report_${new Date().toISOString().slice(0, 10)}.pdf`);
+    showToast("Executive PDF report downloaded successfully!", "success");
+    playSoundFeedback("success");
+  } catch (err) {
+    console.error("PDF generation failed:", err);
+    window.print();
+  }
+}
 
 export function exportAttendanceCSV() {
   if (allAttendanceRecords.length === 0) {
@@ -619,7 +1337,7 @@ export function exportAttendanceCSV() {
     return;
   }
 
-  const headers = ["Student Email", "Date", "Time", "Status", "Latitude", "Longitude", "Verified Method"];
+  const headers = ["Student Name", "USN", "Email", "Subject", "Date", "Time", "Status", "Latitude", "Longitude", "Face Match %", "Verified Method"];
   const rows = allAttendanceRecords.map(rec => {
     let dStr = "N/A";
     let tStr = "N/A";
@@ -629,13 +1347,17 @@ export function exportAttendanceCSV() {
       tStr = d.toLocaleTimeString();
     }
     return [
+      `"${rec.studentName || ''}"`,
+      `"${rec.usn || ''}"`,
       `"${rec.email || ''}"`,
+      `"${rec.subject || 'General'}"`,
       `"${dStr}"`,
       `"${tStr}"`,
       `"${rec.status || 'Present'}"`,
       rec.latitude || '',
       rec.longitude || '',
-      `"${rec.verifiedMethod || 'Smart Attendance Biometrics + GPS'}"`
+      rec.faceMatch || '100',
+      `"${rec.verifiedMethod || 'Biometrics + Radar'}"`
     ];
   });
 
@@ -652,5 +1374,5 @@ export function exportAttendanceCSV() {
 }
 
 export function printAttendanceReport() {
-  window.print();
+  exportAttendancePDF();
 }

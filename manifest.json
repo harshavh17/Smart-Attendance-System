@@ -1,0 +1,21 @@
+{
+  "name": "Smart Attendance Pro - AI Face Biometrics & Radar",
+  "short_name": "Smart Attendance",
+  "description": "Next-Generation Enterprise AI Face Biometrics & GPS Geofencing Attendance Portal",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "background_color": "#080C15",
+  "theme_color": "#2563EB",
+  "icons": [
+    {
+      "src": "assets/logo.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "assets/logo.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    }
+  ]
+}

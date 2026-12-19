@@ -1,76 +1,111 @@
-# Smart Attendance - AI Face Biometrics & Geofence Radar Web Platform 🎓🌐
+# Smart Attendance Pro
 
-An ultra-modern, responsive enterprise web application for smart automated student attendance tracking using **Webcam Face Biometric Verification**, **GPS Geofencing Radar**, and **Dynamic Schedule Management** backed by **Google Firebase**.
-
----
-
-## 🌟 Key Features
-
-### 👤 Student Web Portal
-- **Live In-Browser Face Recognition**: Captures live camera frames using WebRTC with real-time biometric alignment and liveness checks.
-- **GPS Classroom Radar & Geofencing**: Computes distance to classroom coordinates using the HTML5 Geolocation API & Haversine formula (e.g. within 150m radius).
-- **Attendance Percentage Tracker**: Visual animated percentage ring with automatic alerts for students below the 75% attendance criteria.
-- **Dynamic Lecture Scheduling**: Validates attendance against real-time class periods with automatic On-Time vs. Late tagging and duplicate submission guards.
-- **Attendance History & Audit Logs**: Review attendance records with photo snapshots and exact GPS timestamps.
-
-### 🛡️ Faculty & Admin Web Console
-- **Student Enrollment Manager**: Register students with USN, department, semester, section, and enrolled biometric portrait photos.
-- **Interactive Schedule & Geofence Coordinator**: Configure course schedules, room numbers, and set GPS coordinates directly with a single click ("Use My Location").
-- **Live Attendance Feed & Search**: Filter logs by Subject, Date, Status (Present/Late), or search by Student Name/USN.
-- **Defaulters Dashboard & CSV Export**: Automatically lists students with <75% attendance and provides one-click CSV export of full attendance logs.
+A web-based automated student attendance management system built with **HTML, CSS, Vanilla ES6 JavaScript Modules, Firebase Authentication, Cloud Firestore, `@vladmandic/face-api`, Leaflet.js, Chart.js, `jsPDF`, and `qrcodejs`**.
 
 ---
 
-## 🛠️ Technology Stack
-- **Frontend Core**: Semantic HTML5, Vanilla ES6+ JavaScript Modules
-- **Design & UI**: Vanilla CSS3 (CSS Variables, Glassmorphism, Micro-animations, Outfit & Inter Typography)
-- **Mapping & Visuals**: Leaflet.js Geofence Radar Maps, FontAwesome 6 Pro Icons
-- **Backend & Database**: Firebase Authentication, Cloud Firestore, Firebase Storage (with LocalStorage fallback support)
-- **Local Dev Server**: Python 3 `http.server` with CORS enabled / `npx serve`
+## Features & Portals
+
+### 1. Student Portal
+- **Admin-Enrolled Access & Official Face ID Lock**: Students sign in with login credentials created by the Administrator (or activate an unlinked Admin-enrolled `students/{USN}` profile matching their USN and email without overwriting existing admin-uploaded photos). Once signed in, students can update their initial password themselves via **Change Password** (or request a reset link via **Forgot / Reset Password?**). Open self-registration by un-enrolled users is blocked in both `auth.js` and `firestore.rules`. Once enrolled, `faceIdLocked: true` prevents students from changing their Face ID; only an Admin can reset or replace it.
+- **Active Faculty Session Filtering**: Displays only `ACTIVE`, unexpired `live_sessions` matching the student's `semester` and `section`.
+- **Single-Face & Blink Liveness Check**: Uses `@vladmandic/face-api` (`TinyFaceDetector` + `FaceLandmark68Net`) to compute the 6-point Eye Aspect Ratio (EAR) and require a real blink cycle (`open -> closed -> open`) with exactly one face in view before enabling capture and submission.
+- **128D Face Recognition**: Extracts 128-dimensional face descriptors with `FaceRecognitionNet` and verifies Euclidean distance `< 0.48` against the student's enrolled portrait. If models fail to load, attendance is blocked with an error.
+- **Strict GPS Geofencing & Session PIN**: Requires a live browser GPS fix (with accuracy `<= 150m` and distance within the Admin-configured classroom radius in `settings/classroom_config`) **and** the 6-digit Faculty Session PIN, verified against `session_pins/{sessionId}` in Firestore rules.
+- **Duplicate & Late Rules**: Stores each check-in using deterministic document ID `{sessionId}_{uid}` (enforced in Firestore rules). Marks `Present` within 5 minutes of session start and `Late` after 5 minutes.
+- **Real Subject Analytics & Heatmap**: Calculates subject-wise attendance percentages and 75% defaulter recovery targets from held sessions (counting missed concluded sessions as absences) plus a 60-day activity heatmap.
+- **Digital Student ID Card**: Printable ID card with enrolled photo, student metadata, and a QR code generated via `qrcodejs`.
+
+### 2. Faculty Portal
+- **Admin-Provisioned Access**: Faculty accounts can only be created by an Administrator (`users/{uid}` with `role: "faculty"`).
+- **Live 15-Minute Attendance Sessions**: Starts a timed lecture window in `live_sessions/{sessionId}` linked to a schedule's subject, semester, section, and room, with a cryptographically random 6-digit PIN (`crypto.getRandomValues`) stored separately in `session_pins/{sessionId}` so students cannot read it.
+- **Live Check-In Roster & Overrides**: Streams real-time check-ins for the active session and allows manual status overrides (`Present`, `Late`, `On-Duty (OD)`, `Absent`).
+
+### 3. Admin Console
+- **Role-Based Administration**: Admin accounts are provisioned in Firebase Console (`users/{uid}` with `role: "admin"`).
+- **Real-Time Analytics & Audit Logs**: Live attendance logs, 6-day attendance rate line chart, department distribution doughnut chart, and `<75%` defaulters table calculated from conducted `live_sessions` and `attendance` records.
+- **Student & Faculty Directory**: Create Student and Faculty accounts with initial login passwords (via secondary Firebase Auth instance so the admin session stays active), reset/replace locked Face IDs, and remove profiles.
+- **Timetable & Classroom Geofence Calibration**: Manage `class_schedules` and calibrate/save classroom latitude, longitude, and radius (`settings/classroom_config`) on an interactive Leaflet map.
+- **PDF & CSV Export**: Export attendance records using `jsPDF` (`jspdf-autotable`) and CSV download.
 
 ---
 
-## 🚀 Quick Start Guide
+## Technology Stack
 
-### Running Locally with Python:
+| Layer | Technologies Used |
+| :--- | :--- |
+| **Frontend** | Semantic HTML5, Vanilla CSS3, Vanilla ES6+ JavaScript Modules |
+| **Face Biometrics** | `@vladmandic/face-api` (`tinyFaceDetector`, `faceLandmark68Net`, `faceRecognitionNet`) |
+| **Maps & Charts** | `Leaflet.js` (OpenStreetMap), `Chart.js` |
+| **Exports & ID QR** | `jsPDF`, `jspdf-autotable`, `qrcodejs` |
+| **Backend & Auth** | Firebase Authentication, Cloud Firestore, Firestore Security Rules |
+| **PWA & Dev Server** | `manifest.json`, `sw.js` (asset caching), Python `http.server` (`server.py`) |
+
+---
+
+## Setup & Running Locally
+
+### 1. Firebase Setup
+1. Create your Admin user in **Firebase Console → Authentication → Users** and copy the user's **UID**.
+2. In **Firestore Database → `users` collection**, create a document with ID `<UID>` and fields:
+   - `uid`: `"<UID>"`
+   - `email`: `"<admin email>"`
+   - `role`: `"admin"`
+3. Deploy Firestore rules:
+   ```bash
+   firebase deploy --only firestore:rules
+   ```
+
+### 2. Run Locally
 ```bash
 python server.py
-```
-Open your browser at: `http://localhost:8080`
-
-### Running with Node / NPM:
-```bash
-npm start
 ```
 or
 ```bash
 npx serve -s . -l 8080
 ```
+Open `http://localhost:8080` in your browser.
 
 ---
 
-## 📁 Project Structure
+## Project Structure
 
 ```text
 smart_attendance/
-├── assets/             # Brand logos, icons, favicons
+├── assets/                 # App logo (logo.png) and favicon (favicon.svg)
 ├── css/
-│   └── style.css       # Complete responsive enterprise stylesheet
+│   └── style.css           # Application stylesheet (dark & light themes)
 ├── js/
-│   ├── app.js          # Master event listeners and navigation controller
-│   ├── auth.js         # Authentication, user roles, session management
-│   ├── student.js      # Student dashboard, webcam face scanner, GPS geofencing
-│   ├── admin.js        # Admin console, student management, schedule coordinator
-│   └── firebase-config.js # Firebase modular SDK initialization
-├── index.html          # Main single-page application entry point
-├── server.py           # Python local server with CORS support
-├── package.json        # NPM scripts configuration
-└── README.md           # Documentation
+│   ├── app.js              # Event wiring and view routing
+│   ├── auth.js             # Firebase Auth, users/{uid} role checks, admin faculty creation
+│   ├── student.js          # Student dashboard, blink/face verification, GPS check, analytics
+│   ├── faculty.js          # Faculty live sessions, separate session PINs, live roster overrides
+│   ├── admin.js            # Admin console, charts, defaulters, student/faculty/schedule CRUD
+│   ├── firebase-config.js  # Firebase SDK initialization (primary + admin helper Auth)
+│   └── utils.js            # HTML escaping (XSS protection) and image URL validation
+├── index.html              # Single-page application HTML
+├── firestore.rules         # Role-based Firestore security rules & session PIN verification
+├── firebase.json           # Firebase Hosting & Firestore rules configuration
+├── manifest.json           # PWA manifest
+├── sw.js                   # Service worker for static asset caching
+├── server.py               # Local HTTP development server
+├── package.json            # Scripts & project metadata
+└── README.md               # Documentation
 ```
 
 ---
 
-## 🔒 Security & Privacy
-- Biometric verification compares live webcam captures with registered portraits.
-- GPS validation guarantees student is physically within classroom boundaries.
-- Duplicate submission guards prevent multiple check-ins for the same class session.
+## Security Architecture
+- **Database-Enforced Roles (`users/{uid}`)**: Roles (`admin`, `faculty`, `student`) are read from `users/{uid}` and enforced on every Firestore read/write in `firestore.rules` (no email-pattern guessing or `localStorage` role trust).
+- **Protected Session PINs**: Session PINs are written to `session_pins/{sessionId}`, which students cannot query or read; Firestore rules validate `request.resource.data.sessionPin == pinDoc.data.pin` on attendance creation.
+- **Server-Validated Check-In Rules**: Firestore security rules enforce server timestamp (`date == request.time`), allowed `Present`/`Late` status window (`<= startTime + 6m` for `Present`), allowed field keys (`hasOnly`), deterministic document ID `{sessionId}_{uid}`, and session PIN equality against `session_pins/{sessionId}`.
+- **XSS Mitigation**: All user-supplied and database-sourced values rendered via `innerHTML` are sanitized with `escapeHtml` / `safeImageUrl`.
+
+---
+
+## Limitations
+- **Client-Side Biometric & GPS Execution**: Face matching (`face-api.js`) and geolocation checks run in the user's browser rather than on a trusted backend server (such as Cloud Functions). A technical attacker using modified client code or mocked browser GPS could spoof biometric scores or coordinates if they also possess the active 6-digit session PIN. Rate limiting for wrong PIN guesses via App Check or Cloud Functions is left as future work.
+- **Presentation Attack Resistance**: The 6-point Eye Aspect Ratio (EAR) blink check blocks static printed photos, but a pre-recorded video of the enrolled student blinking could still pass liveness because there is no challenge-response depth/3D sensor check.
+- **Browser & Hardware Dependencies**: Requires HTTPS (or `localhost`) for webcam and Geolocation API access, plus internet access to load `@vladmandic/face-api` models from CDN and sync with Cloud Firestore (there is no offline attendance submission queue).
+- **Indoor GPS Accuracy**: GPS accuracy indoors or in multi-story buildings can exceed the 150m accuracy threshold or drift outside the classroom radius, causing legitimate indoor check-ins to be blocked unless the classroom radius is sized appropriately.
+- **Client-Side Admin Faculty Creation**: Creating a faculty account via the secondary Firebase Auth instance works from the browser, but deleting a faculty profile from Firestore does not delete their underlying Firebase Authentication user (which requires the Firebase Admin SDK on a backend).

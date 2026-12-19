@@ -1,0 +1,188 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function userDocExists() {
+      return isAuthenticated() && exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function userRole() {
+      return userDocExists() ? get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role : null;
+    }
+
+    function isAdmin() {
+      return userRole() == 'admin';
+    }
+
+    function isFaculty() {
+      return userRole() == 'faculty';
+    }
+
+    function isStudent() {
+      return userRole() == 'student';
+    }
+
+    // User role directory (users/{uid})
+    match /users/{uid} {
+      allow read: if isAuthenticated() && (request.auth.uid == uid || isAdmin());
+      allow create: if isAuthenticated() && (
+        isAdmin() ||
+        (request.auth.uid == uid &&
+         request.resource.data.uid == request.auth.uid &&
+         request.resource.data.role == 'student' &&
+         request.resource.data.usn is string &&
+         exists(/databases/$(database)/documents/students/$(request.resource.data.usn)) &&
+         !('uid' in get(/databases/$(database)/documents/students/$(request.resource.data.usn)).data) &&
+         get(/databases/$(database)/documents/students/$(request.resource.data.usn)).data.email is string &&
+         request.auth.token.email is string &&
+         get(/databases/$(database)/documents/students/$(request.resource.data.usn)).data.email.lower() == request.auth.token.email.lower())
+      );
+      allow update, delete: if isAdmin();
+    }
+
+    // Students collection: Admin manages all; students read only their own profile, activate unlinked email-matched profile, or enroll unlocked Face ID
+    match /students/{studentId} {
+      allow get: if isAdmin() || (
+        isAuthenticated() && (
+          resource == null ||
+          resource.data.uid == request.auth.uid ||
+          (!('uid' in resource.data) &&
+           resource.data.email is string &&
+           request.auth.token.email is string &&
+           resource.data.email.lower() == request.auth.token.email.lower())
+        )
+      );
+      allow list: if isAdmin() || (
+        isAuthenticated() && (
+          resource.data.uid == request.auth.uid ||
+          (resource.data.email is string &&
+           request.auth.token.email is string &&
+           resource.data.email.lower() == request.auth.token.email.lower())
+        )
+      );
+      allow create: if isAdmin();
+      allow update: if isAdmin() || (
+        isStudent() && (
+          (
+            !('uid' in resource.data) &&
+            resource.data.email is string &&
+            request.auth.token.email is string &&
+            resource.data.email.lower() == request.auth.token.email.lower() &&
+            request.resource.data.uid == request.auth.uid &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['uid', 'activatedAt'])
+          ) || (
+            resource.data.uid == request.auth.uid &&
+            request.resource.data.uid == request.auth.uid &&
+            resource.data.faceIdLocked != true &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['photoDataUrl', 'faceIdLocked', 'faceEnrolledAt', 'updatedAt'])
+          )
+        )
+      );
+      allow delete: if isAdmin();
+    }
+
+    // Faculty collection: Only Admin manages faculty; faculty read only their own profile
+    match /faculty/{facultyId} {
+      allow read: if isAdmin() || (
+        isFaculty() && (
+          resource.data.uid == request.auth.uid ||
+          (resource.data.email is string &&
+           request.auth.token.email is string &&
+           resource.data.email.lower() == request.auth.token.email.lower())
+        )
+      );
+      allow create, update, delete: if isAdmin();
+    }
+
+    // Class schedules: Authenticated users read; only Admin manages schedules
+    match /class_schedules/{scheduleId} {
+      allow read: if isAuthenticated();
+      allow create, update, delete: if isAdmin();
+    }
+
+    // Live class sessions: Faculty manage only their own sessions (PIN is NOT stored here)
+    match /live_sessions/{sessionId} {
+      allow read: if isAuthenticated();
+      allow create: if isAdmin() || (isFaculty() && request.resource.data.facultyUid == request.auth.uid);
+      allow update, delete: if isAdmin() || (isFaculty() && resource.data.facultyUid == request.auth.uid);
+    }
+
+    // Session PINs: Students CANNOT read; Faculty read/manage only their own session PINs
+    match /session_pins/{sessionId} {
+      allow read: if isAdmin() || (isFaculty() && resource.data.facultyUid == request.auth.uid);
+      allow create: if isAdmin() || (isFaculty() && request.resource.data.facultyUid == request.auth.uid);
+      allow update, delete: if isAdmin() || (isFaculty() && resource.data.facultyUid == request.auth.uid);
+    }
+
+    function isValidStudentAttendanceCreate(attendanceId) {
+      let userDoc = get(/databases/$(database)/documents/users/$(request.auth.uid));
+      let sessionDoc = get(/databases/$(database)/documents/live_sessions/$(request.resource.data.sessionId));
+      let pinDoc = get(/databases/$(database)/documents/session_pins/$(request.resource.data.sessionId));
+      let studentDoc = get(/databases/$(database)/documents/students/$(userDoc.data.usn));
+      return isAuthenticated()
+        && request.resource.data.keys().hasOnly([
+          'sessionId', 'sessionPin', 'userId', 'email', 'usn', 'studentName',
+          'semester', 'section', 'subject', 'date', 'status',
+          'minutesSinceSessionStart', 'faceDetected', 'faceMatch',
+          'latitude', 'longitude', 'gpsAccuracy', 'distanceFromClass', 'verifiedMethod'
+        ])
+        && request.resource.data.userId == request.auth.uid
+        && request.resource.data.sessionId is string
+        && request.resource.data.sessionPin is string
+        && request.resource.data.date == request.time
+        && request.resource.data.status in ['Present', 'Late']
+        && (
+          request.resource.data.status == 'Late' ||
+          !(sessionDoc.data.startTime is timestamp) ||
+          request.time <= sessionDoc.data.startTime + duration.value(6, 'm')
+        )
+        && request.resource.data.faceDetected == true
+        && request.resource.data.faceMatch is number
+        && request.resource.data.faceMatch >= 50
+        && request.resource.data.faceMatch <= 100
+        && request.resource.data.latitude is number
+        && request.resource.data.latitude >= -90
+        && request.resource.data.latitude <= 90
+        && request.resource.data.longitude is number
+        && request.resource.data.longitude >= -180
+        && request.resource.data.longitude <= 180
+        && request.resource.data.gpsAccuracy is number
+        && request.resource.data.gpsAccuracy >= 0
+        && request.resource.data.gpsAccuracy <= 150
+        && request.resource.data.distanceFromClass is number
+        && request.resource.data.distanceFromClass >= 0
+        && attendanceId == request.resource.data.sessionId + '_' + request.auth.uid
+        && userDoc.data.role == 'student'
+        && userDoc.data.usn is string
+        && sessionDoc.data.status == 'ACTIVE'
+        && sessionDoc.data.expiresAtTs is timestamp
+        && request.time <= sessionDoc.data.expiresAtTs
+        && request.resource.data.sessionPin == pinDoc.data.pin
+        && studentDoc.data.uid == request.auth.uid
+        && studentDoc.data.semester is string
+        && sessionDoc.data.semester is string
+        && studentDoc.data.semester.trim().upper() == sessionDoc.data.semester.trim().upper()
+        && studentDoc.data.section is string
+        && sessionDoc.data.section is string
+        && studentDoc.data.section.trim().upper() == sessionDoc.data.section.trim().upper();
+    }
+
+    // Attendance records: Students read only their own; create only via verified sessionId_uid + PIN + active session; cannot edit or delete
+    match /attendance/{attendanceId} {
+      allow read: if isAdmin() || isFaculty() || (isStudent() && resource.data.userId == request.auth.uid);
+      allow create: if isValidStudentAttendanceCreate(attendanceId);
+      allow update: if isAdmin() || isFaculty();
+      allow delete: if isAdmin();
+    }
+
+    // System settings (Geofence / Classroom config): Authenticated read; Admin write only
+    match /settings/{settingId} {
+      allow read: if isAuthenticated();
+      allow write: if isAdmin();
+    }
+  }
+}

@@ -34,3 +34,4 @@ build - Copy/
 dist/
 __pycache__/
 *.pyc
+.firebase/

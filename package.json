@@ -6,7 +6,8 @@
   "scripts": {
     "start": "python server.py",
     "serve": "npx serve -s . -l 8080",
-    "dev": "python server.py"
+    "dev": "python server.py",
+    "deploy": "firebase deploy"
   },
   "keywords": [
     "attendance",

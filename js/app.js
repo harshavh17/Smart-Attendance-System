@@ -5,11 +5,15 @@
 import {
   initAuthListener,
   loginStudent,
+  loginFaculty,
   loginAdmin,
   registerStudentAccount,
+  changeCurrentUserPassword,
+  requestStudentPasswordReset,
   handleSignOut,
   switchView,
   showToast,
+  toggleTheme,
   currentUser,
   userRole
 } from "./auth.js";
@@ -27,8 +31,16 @@ import {
   closeEnrollFaceModal,
   startEnrollCamera,
   captureEnrollPhoto,
-  submitEnrollFace
+  submitEnrollFace,
+  openStudentIdCardModal,
+  closeStudentIdCardModal
 } from "./student.js";
+
+import {
+  initFacultyDashboard,
+  startLiveClassSession,
+  closeLiveClassSession
+} from "./faculty.js";
 
 import {
   initAdminDashboard,
@@ -36,14 +48,31 @@ import {
   closeAddStudentModal,
   startStudentCamera,
   captureStudentRegPhoto,
+  handleStudentPhotoUpload,
+  clearStudentRegPhoto,
   saveNewStudent,
+  openAddFacultyModal,
+  closeAddFacultyModal,
+  saveNewFaculty,
   saveClassSchedule,
   filterAttendanceRecords,
   exportAttendanceCSV,
+  exportAttendancePDF,
   printAttendanceReport,
   initAdminLocationMap,
-  calibrateClassroomLocation
+  calibrateClassroomLocation,
+  saveGeofenceSettings,
+  resetGeofenceSettings
 } from "./admin.js";
+
+// Register Service Worker for PWA
+if ('serviceWorker' in navigator) {
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('./sw.js')
+      .then(reg => console.log('✅ ServiceWorker Registered:', reg.scope))
+      .catch(err => console.warn('ServiceWorker registration error:', err));
+  });
+}
 
 // DOM Ready
 document.addEventListener("DOMContentLoaded", () => {
@@ -53,6 +82,9 @@ document.addEventListener("DOMContentLoaded", () => {
       if (role === "admin") {
         switchView("adminDashboardView");
         initAdminDashboard();
+      } else if (role === "faculty") {
+        switchView("facultyDashboardView");
+        initFacultyDashboard();
       } else {
         switchView("studentDashboardView");
         initStudentDashboard();
@@ -67,11 +99,19 @@ document.addEventListener("DOMContentLoaded", () => {
     switchView("studentLoginView");
   });
 
+  document.getElementById("selectFacultyRoleCard")?.addEventListener("click", () => {
+    switchView("facultyLoginView");
+  });
+
   document.getElementById("selectAdminRoleCard")?.addEventListener("click", () => {
     switchView("adminLoginView");
   });
 
   document.getElementById("backToRoleFromStudent")?.addEventListener("click", () => {
+    switchView("roleSelectionView");
+  });
+
+  document.getElementById("backToRoleFromFaculty")?.addEventListener("click", () => {
     switchView("roleSelectionView");
   });
 
@@ -82,13 +122,17 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("navBrandHome")?.addEventListener("click", () => {
     if (currentUser) {
       if (userRole === "admin") switchView("adminDashboardView");
+      else if (userRole === "faculty") switchView("facultyDashboardView");
       else switchView("studentDashboardView");
     } else {
       switchView("roleSelectionView");
     }
   });
 
-  // 3. Student Auth Tabs (Sign In vs Sign Up / Create New User)
+  // 3. Theme Toggle Button
+  document.getElementById("navThemeToggleBtn")?.addEventListener("click", toggleTheme);
+
+  // 4. Student Auth Tabs (Sign In vs Create New Account)
   const tabSignInBtn = document.getElementById("tabSignInBtn");
   const tabSignUpBtn = document.getElementById("tabSignUpBtn");
   const studentSignInForm = document.getElementById("studentLoginForm");
@@ -108,7 +152,7 @@ document.addEventListener("DOMContentLoaded", () => {
     if (studentSignUpForm) studentSignUpForm.style.display = "block";
   });
 
-  // 4. Student Sign In Form Submit
+  // Student Sign In
   studentSignInForm?.addEventListener("submit", async (e) => {
     e.preventDefault();
     const email = document.getElementById("studentEmailInput").value.trim();
@@ -127,11 +171,58 @@ document.addEventListener("DOMContentLoaded", () => {
 
     if (btn) {
       btn.disabled = false;
-      btn.innerHTML = `<i class="fas fa-right-to-bracket"></i> SIGN IN`;
+      btn.innerHTML = `Sign In`;
     }
   });
 
-  // 5. Student Self Sign-Up Form Submit (Make New User ID)
+  // Student Forgot / Reset Password Link
+  document.getElementById("studentForgotPasswordBtn")?.addEventListener("click", async () => {
+    const email = document.getElementById("studentEmailInput")?.value.trim() || "";
+    await requestStudentPasswordReset(email);
+  });
+
+  // Student Self-Service Change Password Modal
+  const changePwdModal = document.getElementById("changePasswordModal");
+  const closeChangePwdModal = () => {
+    if (changePwdModal) changePwdModal.classList.remove("active");
+    document.getElementById("changePasswordForm")?.reset();
+  };
+
+  document.getElementById("btnOpenChangePassword")?.addEventListener("click", () => {
+    if (changePwdModal) changePwdModal.classList.add("active");
+  });
+  document.getElementById("closeChangePasswordModalBtn")?.addEventListener("click", closeChangePwdModal);
+  document.getElementById("cancelChangePasswordBtn")?.addEventListener("click", closeChangePwdModal);
+
+  document.getElementById("changePasswordForm")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const currPwd = document.getElementById("currentPasswordInput").value;
+    const newPwd = document.getElementById("newPasswordInput").value;
+    const confirmPwd = document.getElementById("confirmNewPasswordInput").value;
+
+    if (newPwd !== confirmPwd) {
+      showToast("New password and confirmation do not match.", "error");
+      return;
+    }
+
+    const saveBtn = document.getElementById("saveChangePasswordBtn");
+    if (saveBtn) {
+      saveBtn.disabled = true;
+      saveBtn.innerHTML = `<i class="fas fa-spinner fa-spin"></i> Updating...`;
+    }
+
+    const ok = await changeCurrentUserPassword(currPwd, newPwd);
+    if (ok) {
+      closeChangePwdModal();
+    }
+
+    if (saveBtn) {
+      saveBtn.disabled = false;
+      saveBtn.innerHTML = `<i class="fas fa-check"></i> Update Password`;
+    }
+  });
+
+  // Student Sign Up
   studentSignUpForm?.addEventListener("submit", async (e) => {
     e.preventDefault();
     const data = {
@@ -159,7 +250,32 @@ document.addEventListener("DOMContentLoaded", () => {
 
     if (btn) {
       btn.disabled = false;
-      btn.innerHTML = `<i class="fas fa-user-plus"></i> CREATE ACCOUNT`;
+      btn.innerHTML = `Activate Account`;
+    }
+  });
+
+  // 5. Faculty Login Form (Admin creates faculty accounts)
+  const facultySignInForm = document.getElementById("facultyLoginForm");
+
+  facultySignInForm?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const email = document.getElementById("facultyEmailInput").value.trim();
+    const password = document.getElementById("facultyPasswordInput").value;
+    const btn = document.getElementById("facultyLoginBtn");
+
+    if (btn) {
+      btn.disabled = true;
+      btn.innerHTML = `<i class="fas fa-spinner fa-spin"></i> Authenticating...`;
+    }
+
+    const success = await loginFaculty(email, password);
+    if (success) {
+      initFacultyDashboard();
+    }
+
+    if (btn) {
+      btn.disabled = false;
+      btn.innerHTML = `Sign In`;
     }
   });
 
@@ -182,35 +298,71 @@ document.addEventListener("DOMContentLoaded", () => {
 
     if (btn) {
       btn.disabled = false;
-      btn.innerHTML = `<i class="fas fa-shield-halved"></i> ADMIN SIGN IN`;
+      btn.innerHTML = `Sign In`;
     }
   });
 
-  // 7. Demo Quick-Fill Buttons
-  document.getElementById("demoAdminPill")?.addEventListener("click", () => {
-    const emailIn = document.getElementById("adminEmailInput");
-    const passIn = document.getElementById("adminPasswordInput");
-    if (emailIn) emailIn.value = "admin@gmail.com";
-    if (passIn) passIn.value = "admin123";
-    showToast("Filled Admin demo credentials", "info");
+  // Student Forgot / Reset Password Link
+  document.getElementById("studentForgotPasswordBtn")?.addEventListener("click", async () => {
+    const email = document.getElementById("studentEmailInput")?.value.trim() || "";
+    await requestStudentPasswordReset(email);
   });
 
-  document.getElementById("demoStudentPill")?.addEventListener("click", () => {
-    const emailIn = document.getElementById("studentEmailInput");
-    const passIn = document.getElementById("studentPasswordInput");
-    if (emailIn) emailIn.value = "student@gmail.com";
-    if (passIn) passIn.value = "student123";
-    showToast("Filled Student demo credentials", "info");
+  // Student Self-Service Change Password Modal
+  const changePwdModal = document.getElementById("changePasswordModal");
+  const closeChangePwdModal = () => {
+    if (changePwdModal) changePwdModal.classList.remove("active");
+    document.getElementById("changePasswordForm")?.reset();
+  };
+
+  document.getElementById("btnOpenChangePassword")?.addEventListener("click", () => {
+    if (changePwdModal) changePwdModal.classList.add("active");
+  });
+  document.getElementById("closeChangePasswordModalBtn")?.addEventListener("click", closeChangePwdModal);
+  document.getElementById("cancelChangePasswordBtn")?.addEventListener("click", closeChangePwdModal);
+
+  document.getElementById("changePasswordForm")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const currPwd = document.getElementById("currentPasswordInput").value;
+    const newPwd = document.getElementById("newPasswordInput").value;
+    const confirmPwd = document.getElementById("confirmNewPasswordInput").value;
+
+    if (newPwd !== confirmPwd) {
+      showToast("New password and confirmation do not match.", "error");
+      return;
+    }
+
+    const saveBtn = document.getElementById("saveChangePasswordBtn");
+    if (saveBtn) {
+      saveBtn.disabled = true;
+      saveBtn.innerHTML = `<i class="fas fa-spinner fa-spin"></i> Updating...`;
+    }
+
+    const ok = await changeCurrentUserPassword(currPwd, newPwd);
+    if (ok) {
+      closeChangePwdModal();
+    }
+
+    if (saveBtn) {
+      saveBtn.disabled = false;
+      saveBtn.innerHTML = `<i class="fas fa-check"></i> Update Password`;
+    }
   });
 
-  // 8. Global Sign Out
+  // 7. Global Sign Out
   document.getElementById("navLogoutBtn")?.addEventListener("click", handleSignOut);
   document.getElementById("studentLogoutBtn")?.addEventListener("click", handleSignOut);
+  document.getElementById("facultyLogoutBtn")?.addEventListener("click", handleSignOut);
   document.getElementById("adminLogoutBtn")?.addEventListener("click", handleSignOut);
 
   // 9. Student Dashboard Actions
   document.getElementById("btnMarkAttendance")?.addEventListener("click", openScannerModal);
   document.getElementById("btnLiveLocation")?.addEventListener("click", openLocationModal);
+  document.getElementById("btnViewIdCard")?.addEventListener("click", openStudentIdCardModal);
+  document.getElementById("closeIdCardModalBtn")?.addEventListener("click", closeStudentIdCardModal);
+  document.getElementById("closeIdCardActionBtn")?.addEventListener("click", closeStudentIdCardModal);
+  document.getElementById("printIdCardBtn")?.addEventListener("click", () => window.print());
+
   document.getElementById("btnAttendanceHistory")?.addEventListener("click", () => {
     document.getElementById("studentHistorySection")?.scrollIntoView({ behavior: "smooth" });
   });
@@ -233,8 +385,13 @@ document.addEventListener("DOMContentLoaded", () => {
   // 11. Location Modal Buttons
   document.getElementById("closeLocationModalBtn")?.addEventListener("click", closeLocationModal);
   document.getElementById("closeLocationBtnAction")?.addEventListener("click", closeLocationModal);
+  document.getElementById("btnRefreshStudentLocation")?.addEventListener("click", openLocationModal);
 
-  // 12. Admin Navigation Tabs
+  // 12. Faculty Controls
+  document.getElementById("btnStartFacultySession")?.addEventListener("click", startLiveClassSession);
+  document.getElementById("btnCloseFacultySession")?.addEventListener("click", closeLiveClassSession);
+
+  // 13. Admin Navigation Tabs
   document.querySelectorAll(".admin-tab-btn").forEach(tab => {
     tab.addEventListener("click", (e) => {
       document.querySelectorAll(".admin-tab-btn").forEach(t => t.classList.remove("active"));
@@ -254,25 +411,51 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   });
 
-  // 13. Admin Search, CSV Export, Print & Calibration
+  // 14. Admin Search, CSV Export, PDF Export & Calibration
   document.getElementById("attendanceSearchInput")?.addEventListener("input", filterAttendanceRecords);
   document.getElementById("exportCsvBtn")?.addEventListener("click", exportAttendanceCSV);
-  document.getElementById("printReportBtn")?.addEventListener("click", printAttendanceReport);
+  document.getElementById("exportPdfBtn")?.addEventListener("click", exportAttendancePDF);
+  document.getElementById("printReportBtn")?.addEventListener("click", exportAttendancePDF);
   document.getElementById("btnCalibrateLocation")?.addEventListener("click", calibrateClassroomLocation);
+  document.getElementById("adminGeofenceForm")?.addEventListener("submit", saveGeofenceSettings);
+  document.getElementById("btnResetGeofenceSettings")?.addEventListener("click", resetGeofenceSettings);
 
-  // 14. Add Student Modal & Registration (Admin Mode)
+  // 15. Add Student Modal & Registration
   document.getElementById("openAddStudentBtn")?.addEventListener("click", openAddStudentModal);
   document.getElementById("closeAddStudentModalBtn")?.addEventListener("click", closeAddStudentModal);
   document.getElementById("cancelAddStudentBtn")?.addEventListener("click", closeAddStudentModal);
+  
+  // Photo Upload & Camera event listeners
+  document.getElementById("regUploadPhotoBtn")?.addEventListener("click", () => {
+    document.getElementById("regStudentFileInput")?.click();
+  });
+  document.getElementById("regStudentAvatarBox")?.addEventListener("click", () => {
+    const video = document.getElementById("regStudentVideo");
+    if (video && video.style.display !== "none") return;
+    document.getElementById("regStudentFileInput")?.click();
+  });
+  document.getElementById("regStudentFileInput")?.addEventListener("change", (e) => {
+    if (e.target.files && e.target.files[0]) {
+      handleStudentPhotoUpload(e.target.files[0]);
+    }
+  });
+  document.getElementById("regClearPhotoBtn")?.addEventListener("click", clearStudentRegPhoto);
   document.getElementById("regStartCamBtn")?.addEventListener("click", startStudentCamera);
   document.getElementById("regSnapBtn")?.addEventListener("click", captureStudentRegPhoto);
 
   document.getElementById("addStudentForm")?.addEventListener("submit", async (e) => {
     e.preventDefault();
+    const saveBtn = document.getElementById("saveStudentBtn");
+    if (saveBtn) {
+      saveBtn.disabled = true;
+      saveBtn.innerHTML = `<i class="fas fa-spinner fa-spin"></i> Creating...`;
+    }
+
     const studentData = {
       name: document.getElementById("regStudentName").value.trim(),
       usn: document.getElementById("regStudentUsn").value.trim(),
       email: document.getElementById("regStudentEmail").value.trim(),
+      password: document.getElementById("regStudentPassword").value,
       department: document.getElementById("regStudentDept").value.trim(),
       semester: document.getElementById("regStudentSemester").value.trim(),
       section: document.getElementById("regStudentSection").value.trim(),
@@ -282,12 +465,48 @@ document.addEventListener("DOMContentLoaded", () => {
     const success = await saveNewStudent(studentData);
     if (success) {
       document.getElementById("addStudentForm").reset();
-      const preview = document.getElementById("regStudentPreview");
-      if (preview) preview.style.display = "none";
+      clearStudentRegPhoto();
+    }
+
+    if (saveBtn) {
+      saveBtn.disabled = false;
+      saveBtn.innerHTML = `<i class="fas fa-save"></i> Save Student Profile`;
     }
   });
 
-  // 15. Add Class Schedule Form
+  // 15b. Add Faculty Modal (Admin Only)
+  document.getElementById("openAddFacultyBtn")?.addEventListener("click", openAddFacultyModal);
+  document.getElementById("closeAddFacultyModalBtn")?.addEventListener("click", closeAddFacultyModal);
+  document.getElementById("cancelAddFacultyBtn")?.addEventListener("click", closeAddFacultyModal);
+  document.getElementById("addFacultyForm")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const saveBtn = document.getElementById("saveFacultyBtn");
+    if (saveBtn) {
+      saveBtn.disabled = true;
+      saveBtn.innerHTML = `<i class="fas fa-spinner fa-spin"></i> Creating...`;
+    }
+
+    const facultyData = {
+      name: document.getElementById("regFacultyName").value.trim(),
+      facultyId: document.getElementById("regFacultyId").value.trim(),
+      email: document.getElementById("regFacultyEmail").value.trim(),
+      password: document.getElementById("regFacultyPassword").value,
+      department: document.getElementById("regFacultyDept").value.trim(),
+      designation: document.getElementById("regFacultyDesignation").value.trim()
+    };
+
+    const success = await saveNewFaculty(facultyData);
+    if (success) {
+      document.getElementById("addFacultyForm").reset();
+    }
+
+    if (saveBtn) {
+      saveBtn.disabled = false;
+      saveBtn.innerHTML = `<i class="fas fa-user-plus"></i> Create Faculty Account`;
+    }
+  });
+
+  // 16. Add Class Schedule Form
   document.getElementById("addClassScheduleForm")?.addEventListener("submit", async (e) => {
     e.preventDefault();
     const scheduleData = {
@@ -307,7 +526,7 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   });
 
-  // Password toggles
+  // 17. Password Visibility Toggles
   document.querySelectorAll(".form-input-toggle").forEach(toggle => {
     toggle.addEventListener("click", () => {
       const input = toggle.parentElement.querySelector("input");

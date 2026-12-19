@@ -1,11 +1,10 @@
 // ============================================================
-// STUDENT PORTAL MODULE (ENTERPRISE BIOMETRICS & RADAR)
+// STUDENT PORTAL MODULE (ENTERPRISE BIOMETRICS, RADAR & ANALYTICS)
 // ============================================================
 
 import { 
   db, 
   collection, 
-  addDoc, 
   doc,
   updateDoc,
   query, 
@@ -13,31 +12,104 @@ import {
   orderBy, 
   onSnapshot, 
   serverTimestamp,
-  getDocs
+  getDocs,
+  setDoc,
+  getDoc
 } from "./firebase-config.js";
 import { currentUser, showToast, studentProfile, playSoundFeedback, enrollStudentFace, fetchStudentProfile } from "./auth.js";
+import { escapeHtml, safeImageUrl } from "./utils.js";
 
-// Classroom Geofencing Coordinates
-export const CLASSROOM_CONFIG = {
+// Classroom Geofencing Configuration (Persisted & Synchronized via Firestore)
+export let CLASSROOM_CONFIG = {
   lat: 12.734404,
   lng: 77.293375,
-  radiusMeters: 100, // 100 meters strict classroom boundary
+  radiusMeters: 120,
   name: "Classroom 101 - Main Academic Block"
 };
+
+const MAX_GPS_ACCURACY_METERS = 150;
+const LATE_AFTER_MINUTES = 5;
+
+// Load saved config directly from Firestore so Admin calibration applies to everyone
+export async function loadClassroomConfig() {
+  try {
+    const docRef = doc(db, "settings", "classroom_config");
+    const docSnap = await getDoc(docRef);
+    if (docSnap && docSnap.exists()) {
+      const data = docSnap.data();
+      if (typeof data.lat === "number") CLASSROOM_CONFIG.lat = data.lat;
+      if (typeof data.lng === "number") CLASSROOM_CONFIG.lng = data.lng;
+      if (typeof data.radiusMeters === "number") CLASSROOM_CONFIG.radiusMeters = data.radiusMeters;
+      if (typeof data.name === "string" && data.name) CLASSROOM_CONFIG.name = data.name;
+    }
+  } catch (e) {
+    console.warn("Classroom geofence cloud sync notice:", e.message);
+  }
+  return CLASSROOM_CONFIG;
+}
+
+// Update and persist geofence settings to Firestore
+export async function updateClassroomConfig(newConfig) {
+  const nextConfig = {
+    lat: typeof newConfig.lat === "number" ? newConfig.lat : CLASSROOM_CONFIG.lat,
+    lng: typeof newConfig.lng === "number" ? newConfig.lng : CLASSROOM_CONFIG.lng,
+    radiusMeters: typeof newConfig.radiusMeters === "number" ? newConfig.radiusMeters : CLASSROOM_CONFIG.radiusMeters,
+    name: newConfig.name || CLASSROOM_CONFIG.name
+  };
+  try {
+    await setDoc(doc(db, "settings", "classroom_config"), {
+      ...nextConfig,
+      updatedAt: serverTimestamp()
+    });
+    Object.assign(CLASSROOM_CONFIG, nextConfig);
+    return true;
+  } catch (e) {
+    console.warn("Could not write geofence to Firestore settings:", e.message);
+    return false;
+  }
+}
+
+// Listen to realtime geofence changes from Admin in Firestore
+export function listenToClassroomConfig() {
+  try {
+    const docRef = doc(db, "settings", "classroom_config");
+    return onSnapshot(docRef, (snap) => {
+      if (snap && snap.exists()) {
+        const data = snap.data();
+        if (typeof data.lat === "number") CLASSROOM_CONFIG.lat = data.lat;
+        if (typeof data.lng === "number") CLASSROOM_CONFIG.lng = data.lng;
+        if (typeof data.radiusMeters === "number") CLASSROOM_CONFIG.radiusMeters = data.radiusMeters;
+        if (typeof data.name === "string" && data.name) CLASSROOM_CONFIG.name = data.name;
+      }
+    }, (err) => {
+      console.warn("Realtime geofence listener notice:", err.message);
+    });
+  } catch (e) {
+    console.warn("Realtime listener setup notice:", e.message);
+  }
+}
 
 let cameraStream = null;
 let capturedPhotoData = null;
 let currentStudentPosition = null;
+let lastGpsError = null;
 let historyUnsubscribe = null;
+let sessionsUnsubscribe = null;
 let studentLocationMap = null;
 let latestFaceMatchScore = 0;
 let latestFaceMatchSuccess = false;
 let enrollCamStream = null;
 let enrollCapturedPhoto = null;
+let livenessVerified = false;
+let singleFaceVisible = false;
+let livenessDetectionLoop = null;
+let studentAttendanceDocs = [];
+let studentHeldSessions = [];
+let activeMatchingSessions = [];
 
 // Calculate Distance using Haversine formula (in meters)
 export function getHaversineDistance(lat1, lon1, lat2, lon2) {
-  const R = 6371e3; // Earth radius in meters
+  const R = 6371e3;
   const phi1 = (lat1 * Math.PI) / 180;
   const phi2 = (lat2 * Math.PI) / 180;
   const deltaPhi = ((lat2 - lat1) * Math.PI) / 180;
@@ -49,7 +121,7 @@ export function getHaversineDistance(lat1, lon1, lat2, lon2) {
     Math.sin(deltaLambda / 2) * Math.sin(deltaLambda / 2);
   const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 
-  return R * c; // Distance in meters
+  return R * c;
 }
 
 // Initialize Student Dashboard
@@ -70,112 +142,353 @@ export async function initStudentDashboard() {
   if (nameEl) nameEl.textContent = studentProfile?.studentName || currentUser.email.split("@")[0].toUpperCase();
   if (deptEl) deptEl.textContent = studentProfile ? `${studentProfile.department} • Sem ${studentProfile.semester || "1"} (${studentProfile.section || "A"}) • USN: ${studentProfile.usn || studentProfile.id}` : "Enrolled Student";
 
-  // Show Registered Face Avatar if enrolled
   if (avatarContainer) {
-    if (studentProfile?.photoDataUrl) {
-      avatarContainer.innerHTML = `<img src="${studentProfile.photoDataUrl}" style="width:100%;height:100%;object-fit:cover;" alt="Face ID" />`;
+    const safePhoto = safeImageUrl(studentProfile?.photoDataUrl);
+    if (safePhoto) {
+      avatarContainer.innerHTML = `<img src="${safePhoto}" style="width:100%;height:100%;object-fit:cover;" alt="Face ID" />`;
     } else {
       avatarContainer.innerHTML = `<i class="fas fa-user-graduate"></i>`;
     }
   }
 
-  if (faceStatusEl) {
-    if (studentProfile?.photoDataUrl) {
-      faceStatusEl.innerHTML = `<span style="color: #34D399;"><i class="fas fa-circle-check"></i> Face ID Enrolled</span>`;
+  const isEnrolledAndLocked = !!(studentProfile?.photoDataUrl && studentProfile?.faceIdLocked !== false);
+  const enrollBtn = document.getElementById("btnEnrollFaceID");
+
+  if (enrollBtn) {
+    if (isEnrolledAndLocked) {
+      enrollBtn.innerHTML = `<i class="fas fa-lock"></i> Face ID Locked (Admin Only)`;
+      enrollBtn.style.background = "rgba(16, 185, 129, 0.15)";
+      enrollBtn.style.borderColor = "rgba(16, 185, 129, 0.4)";
+      enrollBtn.style.color = "#34D399";
+      enrollBtn.title = "Face ID is permanently locked to prevent unauthorized changes. Only an Administrator can reset it.";
     } else {
-      faceStatusEl.innerHTML = `<span style="color: #F59E0B;"><i class="fas fa-triangle-exclamation"></i> Face ID Not Enrolled (Click to Setup)</span>`;
+      enrollBtn.innerHTML = `<i class="fas fa-camera"></i> Setup Face ID`;
+      enrollBtn.style.background = "rgba(255,255,255,0.15)";
+      enrollBtn.style.borderColor = "rgba(255,255,255,0.35)";
+      enrollBtn.style.color = "#FFFFFF";
+      enrollBtn.title = "Enroll your official biometric Face ID";
     }
   }
 
+  if (faceStatusEl) {
+    if (isEnrolledAndLocked) {
+      faceStatusEl.innerHTML = `<div style="color: #34D399; font-weight: 700;"><i class="fas fa-shield-halved"></i> Face ID Locked</div><div style="font-size: 0.72rem; color: var(--text-dim); margin-top: 2px;">Official Biometric • Admin Changes Only</div>`;
+    } else {
+      faceStatusEl.innerHTML = `<div style="color: #F59E0B; font-weight: 700;"><i class="fas fa-triangle-exclamation"></i> Not Enrolled</div><div style="font-size: 0.72rem; color: var(--text-dim); margin-top: 2px;">Setup Required Before Attendance</div>`;
+    }
+  }
+
+  loadActiveStudentSessions();
   listenToStudentHistory();
+
+  // Load geofencing & prefetch student GPS coordinates
+  await loadClassroomConfig();
+  listenToClassroomConfig();
+  fetchStudentCurrentLocation();
 }
 
-// Realtime Attendance History
-export function listenToStudentHistory() {
-  if (!currentUser) return;
+// Load Active, Unexpired Faculty Sessions matching Student's Semester & Section
+export async function loadActiveStudentSessions() {
+  const selectModal = document.getElementById("scannerSubjectSelect");
+  const studentSem = String(studentProfile?.semester || "").trim().toUpperCase();
+  const studentSec = String(studentProfile?.section || "").trim().toUpperCase();
 
-  if (historyUnsubscribe) historyUnsubscribe();
+  try {
+    const q = query(collection(db, "live_sessions"), where("status", "==", "ACTIVE"));
+    const snap = await getDocs(q);
+    const now = Date.now();
 
+    activeMatchingSessions = snap.docs
+      .map(d => ({ id: d.id, ...d.data() }))
+      .filter(s => {
+        const notExpired = typeof s.expiresAt === "number" && s.expiresAt > now;
+        const sessSem = String(s.semester || "").trim().toUpperCase();
+        const sessSec = String(s.section || "").trim().toUpperCase();
+        return notExpired && sessSem === studentSem && sessSec === studentSec;
+      })
+      .sort((a, b) => (b.startMillis || 0) - (a.startMillis || 0));
+
+    if (selectModal) {
+      if (activeMatchingSessions.length === 0) {
+        selectModal.innerHTML = `<option value="">-- No active faculty session for Sem ${escapeHtml(studentSem || "?")} (${escapeHtml(studentSec || "?")}) --</option>`;
+      } else {
+        let html = "";
+        activeMatchingSessions.forEach(s => {
+          const minsLeft = Math.max(1, Math.ceil((s.expiresAt - now) / 60000));
+          html += `<option value="${escapeHtml(s.id)}">${escapeHtml(s.subject)} (Sem ${escapeHtml(s.semester)}-${escapeHtml(s.section)} • Room ${escapeHtml(s.room || "101")} • ${minsLeft}m left)</option>`;
+        });
+        selectModal.innerHTML = html;
+      }
+    }
+    return activeMatchingSessions;
+  } catch (err) {
+    console.warn("Could not load active sessions:", err);
+    activeMatchingSessions = [];
+    if (selectModal) {
+      selectModal.innerHTML = `<option value="">-- Error loading active sessions --</option>`;
+    }
+    return [];
+  }
+}
+
+// Realtime Attendance History, Held Sessions & Analytics Generation
+function computeAttendanceStreak(records) {
+  const dayKeys = new Set();
+  records.forEach(r => {
+    const isPresent = r.status === "Present" || r.status === "Late" || r.status === "On-Duty (OD)";
+    if (isPresent && r.date && r.date.toDate) {
+      dayKeys.add(r.date.toDate().toISOString().slice(0, 10));
+    }
+  });
+  if (dayKeys.size === 0) return 0;
+
+  const sortedDays = Array.from(dayKeys).sort().reverse();
+  let streak = 1;
+  for (let i = 1; i < sortedDays.length; i++) {
+    const prev = new Date(sortedDays[i - 1] + "T00:00:00Z");
+    const curr = new Date(sortedDays[i] + "T00:00:00Z");
+    const diffDays = Math.round((prev - curr) / 86400000);
+    if (diffDays === 1) streak++;
+    else break;
+  }
+  return streak;
+}
+
+function updateStudentAnalyticsView() {
   const historyTbody = document.getElementById("studentHistoryTableBody");
   const emptyState = document.getElementById("studentHistoryEmpty");
   const tableContainer = document.getElementById("studentHistoryTableContainer");
   const studentTotalDays = document.getElementById("studentTotalDays");
   const studentStreak = document.getElementById("studentStreakCount");
 
-  const q = query(
+  if (studentAttendanceDocs.length === 0) {
+    if (emptyState) emptyState.style.display = "block";
+    if (tableContainer) tableContainer.style.display = "none";
+    if (studentTotalDays) studentTotalDays.textContent = "0";
+    if (studentStreak) studentStreak.textContent = "0 Days";
+    renderSubjectDefaulters([], studentHeldSessions);
+    renderAttendanceHeatmap([]);
+    return;
+  }
+
+  if (emptyState) emptyState.style.display = "none";
+  if (tableContainer) tableContainer.style.display = "block";
+
+  const sorted = [...studentAttendanceDocs].sort((a, b) => {
+    const timeA = a.date?.toMillis ? a.date.toMillis() : 0;
+    const timeB = b.date?.toMillis ? b.date.toMillis() : 0;
+    return timeB - timeA;
+  });
+
+  let rowsHtml = "";
+  let presentCount = 0;
+
+  sorted.forEach(data => {
+    const isPresent = data.status === "Present" || data.status === "Late" || data.status === "On-Duty (OD)";
+    if (isPresent) presentCount++;
+
+    let dateFormatted = "Just now";
+    if (data.date && data.date.toDate) {
+      const d = data.date.toDate();
+      dateFormatted = `${d.toLocaleDateString()} ${d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
+    }
+
+    const hasCoords = data.latitude && data.longitude;
+    const locText = hasCoords ? `${data.latitude.toFixed(4)}, ${data.longitude.toFixed(4)}` : "GPS Radar Verified";
+    const badgeClass = data.status === "Present" ? "status-present" : data.status === "Late" ? "status-warning" : data.status === "On-Duty (OD)" ? "status-info" : "status-failed";
+    const iconClass = isPresent ? "fa-circle-check" : "fa-circle-xmark";
+
+    const safeStatus = escapeHtml(data.status || "Present");
+    const safeSubj = escapeHtml(data.subject || "General Lecture");
+    const safeDate = escapeHtml(dateFormatted);
+    const safeLoc = escapeHtml(locText);
+    const faceBadgeText = data.faceMatch !== undefined && data.faceMatch !== null ? `Match ${escapeHtml(data.faceMatch)}%` : "Biometrics";
+
+    rowsHtml += `
+      <tr>
+        <td>
+          <span class="status-badge ${badgeClass}">
+            <i class="fas ${iconClass}"></i> ${safeStatus}
+          </span>
+        </td>
+        <td>
+          <strong>${safeSubj}</strong><br/>
+          <small style="color:var(--text-muted);">${safeDate}</small>
+        </td>
+        <td><i class="fas fa-satellite-dish" style="color: #60A5FA;"></i> ${safeLoc}</td>
+        <td>
+          <span class="status-badge" style="background: rgba(96, 165, 250, 0.15); color: #60A5FA;">
+            <i class="fas fa-face-smile"></i> ${faceBadgeText}
+          </span>
+        </td>
+      </tr>
+    `;
+  });
+
+  if (historyTbody) historyTbody.innerHTML = rowsHtml;
+  if (studentTotalDays) studentTotalDays.textContent = presentCount.toString();
+  if (studentStreak) studentStreak.textContent = `${computeAttendanceStreak(sorted)} Days`;
+
+  renderSubjectDefaulters(sorted, studentHeldSessions);
+  renderAttendanceHeatmap(sorted);
+}
+
+export function listenToStudentHistory() {
+  if (!currentUser) return;
+
+  if (historyUnsubscribe) historyUnsubscribe();
+  if (sessionsUnsubscribe) sessionsUnsubscribe();
+
+  const qAtt = query(
     collection(db, "attendance"),
     where("userId", "==", currentUser.uid)
   );
 
-  historyUnsubscribe = onSnapshot(q, (snapshot) => {
-    if (!historyTbody) return;
+  historyUnsubscribe = onSnapshot(qAtt, (snapshot) => {
+    studentAttendanceDocs = snapshot.docs.map(d => ({ id: d.id, ...d.data() }));
+    updateStudentAnalyticsView();
+  });
 
-    if (snapshot.empty) {
-      if (emptyState) emptyState.style.display = "block";
-      if (tableContainer) tableContainer.style.display = "none";
-      if (studentTotalDays) studentTotalDays.textContent = "0";
-      return;
-    }
+  const stuSem = String(studentProfile?.semester || "").trim().toUpperCase();
+  const stuSec = String(studentProfile?.section || "").trim().toUpperCase();
+  const qSess = query(collection(db, "live_sessions"));
 
-    if (emptyState) emptyState.style.display = "none";
-    if (tableContainer) tableContainer.style.display = "block";
-
-    let rowsHtml = "";
-    let presentCount = 0;
-
-    const docs = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
-    // Sort descending by timestamp
-    docs.sort((a, b) => {
-      const timeA = a.date?.toMillis ? a.date.toMillis() : 0;
-      const timeB = b.date?.toMillis ? b.date.toMillis() : 0;
-      return timeB - timeA;
-    });
-
-    docs.forEach(data => {
-      const isPresent = data.status === "Present";
-      if (isPresent) presentCount++;
-
-      let dateFormatted = "Just now";
-      if (data.date && data.date.toDate) {
-        const d = data.date.toDate();
-        dateFormatted = `${d.toLocaleDateString()} ${d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
-      }
-
-      const hasCoords = data.latitude && data.longitude;
-      const locText = hasCoords ? `${data.latitude.toFixed(4)}, ${data.longitude.toFixed(4)}` : "GPS Verified";
-      const badgeClass = isPresent ? "status-present" : "status-failed";
-      const iconClass = isPresent ? "fa-circle-check" : "fa-circle-xmark";
-
-      rowsHtml += `
-        <tr>
-          <td>
-            <span class="status-badge ${badgeClass}">
-              <i class="fas ${iconClass}"></i> ${data.status || "Present"}
-            </span>
-          </td>
-          <td>${dateFormatted}</td>
-          <td><i class="fas fa-location-crosshairs" style="color: ${isPresent ? '#34D399' : '#FB7185'}; margin-right: 6px;"></i> ${locText}</td>
-          <td>
-            <span class="status-badge" style="background: rgba(37, 99, 235, 0.15); color: #60A5FA;">
-              <i class="fas fa-face-smile"></i> ${data.faceMatch ? `Match: ${data.faceMatch}%` : 'Face Verified'}
-            </span>
-          </td>
-        </tr>
-      `;
-    });
-
-    historyTbody.innerHTML = rowsHtml;
-
-    if (studentTotalDays) studentTotalDays.textContent = presentCount.toString();
-    if (studentStreak) studentStreak.textContent = `${Math.min(presentCount, 15)} Days 🔥`;
-  }, (error) => {
-    console.error("Error listening to student history:", error);
+  sessionsUnsubscribe = onSnapshot(qSess, (snapshot) => {
+    studentHeldSessions = snapshot.docs
+      .map(d => ({ id: d.id, ...d.data() }))
+      .filter(s => {
+        const sessSem = String(s.semester || "").trim().toUpperCase();
+        const sessSec = String(s.section || "").trim().toUpperCase();
+        return sessSem === stuSem && sessSec === stuSec;
+      });
+    updateStudentAnalyticsView();
+  }, (err) => {
+    console.warn("Could not listen to held sessions:", err.message);
   });
 }
 
+// 75% Subject-Wise Defaulter Analytics & Calculator (Real Held Sessions + Attendance)
+export function renderSubjectDefaulters(records, heldSessions = []) {
+  const container = document.getElementById("studentSubjectDefaulterGrid");
+  if (!container) return;
+
+  const subjectStats = {};
+  const recordedSessionIds = new Set();
+
+  // 1. Count actual attendance records for this student
+  records.forEach(r => {
+    const s = r.subject || "General Lecture";
+    if (!subjectStats[s]) subjectStats[s] = { total: 0, attended: 0 };
+    subjectStats[s].total++;
+    if (r.status === "Present" || r.status === "Late" || r.status === "On-Duty (OD)") {
+      subjectStats[s].attended++;
+    }
+    if (r.sessionId) recordedSessionIds.add(r.sessionId);
+  });
+
+  // 2. Count concluded/expired held sessions for this student's sem & sec where the student has no record (absences)
+  const now = Date.now();
+  heldSessions.forEach(sess => {
+    if (recordedSessionIds.has(sess.id)) return;
+    const hasConcluded = sess.status === "CLOSED" || (typeof sess.expiresAt === "number" && sess.expiresAt <= now);
+    if (!hasConcluded) return;
+
+    const s = sess.subject || "General Lecture";
+    if (!subjectStats[s]) subjectStats[s] = { total: 0, attended: 0 };
+    subjectStats[s].total++;
+  });
+
+  const subjects = Object.keys(subjectStats);
+  if (subjects.length === 0) {
+    container.innerHTML = `<div style="grid-column: 1 / -1; text-align: center; color: var(--text-dim); padding: 1.5rem;">No class sessions conducted or attendance records yet.</div>`;
+    return;
+  }
+
+  let html = "";
+  subjects.forEach(subj => {
+    const stat = subjectStats[subj];
+    const total = stat.total;
+    const attended = stat.attended;
+    const percentage = total > 0 ? Math.round((attended / total) * 100) : 0;
+
+    const isSafe = percentage >= 85;
+    const isWarning = percentage >= 75 && percentage < 85;
+    const isDefaulter = percentage < 75;
+
+    const badgeColor = isSafe ? "#10B981" : isWarning ? "#F59E0B" : "#EF4444";
+    const statusText = isSafe ? "Safe (On Track)" : isWarning ? "Warning (75-84%)" : "CRITICAL: Defaulter Alert (<75%)";
+
+    let tipText = "";
+    if (isDefaulter) {
+      const needed = Math.ceil((0.75 * total - attended) / 0.25);
+      tipText = `<span style="color:#FB7185;"><i class="fas fa-triangle-exclamation"></i> Must attend next <b>${Math.max(1, needed)}</b> classes to reach 75% cutoff</span>`;
+    } else {
+      const canMiss = Math.max(0, Math.floor((attended - 0.75 * total) / 0.75));
+      tipText = `<span style="color:#34D399;"><i class="fas fa-circle-check"></i> Can safely miss <b>${canMiss}</b> class(es) while maintaining >75%</span>`;
+    }
+
+    html += `
+      <div class="defaulter-card" style="border-left: 4px solid ${badgeColor}; background: var(--bg-card); padding: 1.25rem; border-radius: var(--radius-md); border-top: 1px solid var(--border-glass); border-right: 1px solid var(--border-glass); border-bottom: 1px solid var(--border-glass);">
+        <div style="display:flex; justify-content:space-between; align-items:flex-start; margin-bottom:0.5rem;">
+          <div>
+            <h4 style="font-size:1.05rem; margin-bottom:2px;">${escapeHtml(subj)}</h4>
+            <div style="font-size:0.8rem; color:var(--text-muted);">${attended} Attended / ${total} Conducted</div>
+          </div>
+          <div style="font-size:1.4rem; font-weight:800; color:${badgeColor};">${percentage}%</div>
+        </div>
+        
+        <div class="progress-bar-container" style="height:6px; background: rgba(255,255,255,0.1); border-radius:3px; overflow:hidden; margin:0.75rem 0;">
+          <div style="width:${percentage}%; height:100%; background:${badgeColor}; border-radius:3px; transition: width 0.5s ease;"></div>
+        </div>
+
+        <div style="display:flex; justify-content:space-between; align-items:center; font-size:0.82rem; margin-top:6px;">
+          <span style="color:${badgeColor}; font-weight:600;"><i class="fas fa-shield"></i> ${statusText}</span>
+        </div>
+        <div style="font-size:0.8rem; margin-top:6px; padding-top:6px; border-top:1px solid rgba(255,255,255,0.05);">
+          ${tipText}
+        </div>
+      </div>
+    `;
+  });
+
+  container.innerHTML = html;
+}
+
+// Render Interactive GitHub-Style Attendance Heatmap
+export function renderAttendanceHeatmap(records) {
+  const container = document.getElementById("studentAttendanceHeatmap");
+  if (!container) return;
+
+  const dateMap = {};
+  records.forEach(r => {
+    if (r.date && r.date.toDate) {
+      const key = r.date.toDate().toISOString().slice(0, 10);
+      dateMap[key] = (dateMap[key] || 0) + 1;
+    }
+  });
+
+  // Build grid for last 60 days
+  let html = "";
+  const now = new Date();
+  for (let i = 59; i >= 0; i--) {
+    const d = new Date();
+    d.setDate(now.getDate() - i);
+    const key = d.toISOString().slice(0, 10);
+    const count = dateMap[key] || 0;
+
+    let bgClass = "heatmap-0";
+    if (count === 1) bgClass = "heatmap-1";
+    else if (count === 2) bgClass = "heatmap-2";
+    else if (count >= 3) bgClass = "heatmap-3";
+
+    html += `<div class="heatmap-cell ${bgClass}" title="${key}: ${count} check-in(s)"></div>`;
+  }
+
+  container.innerHTML = html;
+}
+
 // ============================================================
-// NEURAL BIOMETRIC FACE RECOGNITION ENGINE (DEEP 128D DESCRIPTORS)
-// Powered by FaceAPI (TinyFaceDetector + Landmarks + 128D Embeddings)
+// AI FACE BIOMETRICS & LIVENESS DETECTION ENGINE
 // ============================================================
 
 let faceApiInitialized = false;
@@ -183,25 +496,25 @@ let faceApiLoadingPromise = null;
 
 export async function ensureFaceApiLoaded() {
   if (faceApiInitialized) return true;
-  if (typeof faceapi === "undefined") {
-    console.warn("FaceAPI library script not yet available in DOM.");
-    return false;
-  }
-
   if (!faceApiLoadingPromise) {
     faceApiLoadingPromise = (async () => {
       try {
-        const MODEL_URL = "https://cdn.jsdelivr.net/npm/@vladmandic/face-api/model/";
+        if (typeof faceapi === "undefined") {
+          console.error("FaceAPI library not loaded in window.");
+          return false;
+        }
+        const MODEL_URL = "https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/";
         await Promise.all([
           faceapi.nets.tinyFaceDetector.loadFromUri(MODEL_URL),
           faceapi.nets.faceLandmark68Net.loadFromUri(MODEL_URL),
           faceapi.nets.faceRecognitionNet.loadFromUri(MODEL_URL)
         ]);
         faceApiInitialized = true;
-        console.log("✅ Deep Neural Face Recognition Models loaded successfully.");
+        console.log("✅ Deep Neural Face Recognition & Landmark Models loaded.");
         return true;
       } catch (err) {
-        console.warn("Could not load remote FaceAPI models, using high-precision local anatomical matcher:", err);
+        console.error("Failed to load face recognition models:", err);
+        faceApiLoadingPromise = null;
         return false;
       }
     })();
@@ -209,216 +522,98 @@ export async function ensureFaceApiLoaded() {
   return faceApiLoadingPromise;
 }
 
-// Auto-trigger model loading on script import
 if (typeof window !== "undefined") {
-  setTimeout(ensureFaceApiLoaded, 500);
+  setTimeout(ensureFaceApiLoaded, 400);
 }
 
-// Extract 128D Deep Neural Facial Biometric Descriptor
+// Extract 128D Deep Neural Biometric Descriptor (requires exactly 1 face)
 export async function getDeepFaceDescriptor(imageSrc) {
   const isLoaded = await ensureFaceApiLoaded();
-  if (!isLoaded || typeof faceapi === "undefined") return null;
+  if (!isLoaded || typeof faceapi === "undefined") {
+    return { descriptor: null, faceCount: 0, error: "FACE_MODELS_FAILED" };
+  }
 
   return new Promise((resolve) => {
     const img = new Image();
     img.crossOrigin = "Anonymous";
     img.onload = async () => {
       try {
-        const detection = await faceapi
-          .detectSingleFace(img, new faceapi.TinyFaceDetectorOptions({ inputSize: 320, scoreThreshold: 0.3 }))
+        const detections = await faceapi
+          .detectAllFaces(img, new faceapi.TinyFaceDetectorOptions({ inputSize: 320, scoreThreshold: 0.35 }))
           .withFaceLandmarks()
           .withFaceDescriptor();
 
-        if (detection && detection.descriptor) {
-          resolve(detection.descriptor);
-        } else {
-          resolve(null);
+        if (!detections || detections.length === 0) {
+          resolve({ descriptor: null, faceCount: 0, error: "NO_FACE_DETECTED" });
+          return;
         }
+        if (detections.length > 1) {
+          resolve({ descriptor: null, faceCount: detections.length, error: "MULTIPLE_FACES" });
+          return;
+        }
+        resolve({ descriptor: detections[0].descriptor, faceCount: 1, error: null });
       } catch (e) {
-        console.warn("Face detection error:", e);
-        resolve(null);
+        resolve({ descriptor: null, faceCount: 0, error: e.message || "DETECTION_FAILED" });
       }
     };
-    img.onerror = () => resolve(null);
+    img.onerror = () => resolve({ descriptor: null, faceCount: 0, error: "IMAGE_LOAD_FAILED" });
     img.src = imageSrc;
   });
 }
 
-// High-Precision Local Geometric & Texture Biometric Fallback (128-Point Feature Vector)
-export async function extractBiometricSignature(imageSrc, canvasSize = 96) {
-  return new Promise((resolve, reject) => {
-    const img = new Image();
-    img.crossOrigin = "Anonymous";
-    img.onload = () => {
-      try {
-        const canvas = document.createElement("canvas");
-        canvas.width = canvasSize;
-        canvas.height = canvasSize;
-        const ctx = canvas.getContext("2d", { willReadFrequently: true });
-        
-        // Square center crop
-        const sSize = Math.min(img.naturalWidth || img.width, img.naturalHeight || img.height);
-        const sx = ((img.naturalWidth || img.width) - sSize) / 2;
-        const sy = ((img.naturalHeight || img.height) - sSize) / 2;
-        ctx.drawImage(img, sx, sy, sSize, sSize, 0, 0, canvasSize, canvasSize);
-
-        const imgData = ctx.getImageData(0, 0, canvasSize, canvasSize);
-        const data = imgData.data;
-
-        const totalPixels = canvasSize * canvasSize;
-        const gray = new Float32Array(totalPixels);
-        let globalSum = 0;
-        let globalSqSum = 0;
-
-        for (let i = 0; i < totalPixels; i++) {
-          const idx = i * 4;
-          const lum = 0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2];
-          gray[i] = lum;
-          globalSum += lum;
-          globalSqSum += lum * lum;
-        }
-
-        const globalMean = globalSum / totalPixels;
-        const globalStd = Math.sqrt(Math.max(1, (globalSqSum / totalPixels) - (globalMean * globalMean)));
-
-        // 16-Zone Grid Matrix
-        const numZones = 16;
-        const zonesPerRow = 4;
-        const zoneW = Math.floor(canvasSize / zonesPerRow);
-        const zoneH = Math.floor(canvasSize / zonesPerRow);
-
-        const zoneLuminance = new Float32Array(numZones);
-        const zoneHGrad = new Float32Array(numZones);
-        const zoneVGrad = new Float32Array(numZones);
-        const zoneContrast = new Float32Array(numZones);
-        const pixelCounts = new Uint32Array(numZones);
-
-        for (let y = 1; y < canvasSize - 1; y++) {
-          const zy = Math.min(zonesPerRow - 1, Math.floor(y / zoneH));
-          for (let x = 1; x < canvasSize - 1; x++) {
-            const zx = Math.min(zonesPerRow - 1, Math.floor(x / zoneW));
-            const zoneIdx = zy * zonesPerRow + zx;
-
-            const centerIdx = y * canvasSize + x;
-            const normLum = (gray[centerIdx] - globalMean) / globalStd;
-
-            const dx = Math.abs(gray[centerIdx + 1] - gray[centerIdx - 1]) / globalStd;
-            const dy = Math.abs(gray[centerIdx + canvasSize] - gray[centerIdx - canvasSize]) / globalStd;
-
-            zoneLuminance[zoneIdx] += normLum;
-            zoneHGrad[zoneIdx] += dx;
-            zoneVGrad[zoneIdx] += dy;
-            zoneContrast[zoneIdx] += normLum * normLum;
-            pixelCounts[zoneIdx]++;
-          }
-        }
-
-        const descriptor = new Float32Array(numZones * 4);
-        for (let z = 0; z < numZones; z++) {
-          const count = pixelCounts[z] || 1;
-          const meanLum = zoneLuminance[z] / count;
-          const meanH = zoneHGrad[z] / count;
-          const meanV = zoneVGrad[z] / count;
-          const variance = Math.sqrt(Math.max(0, (zoneContrast[z] / count) - (meanLum * meanLum)));
-
-          descriptor[z * 4 + 0] = meanLum;
-          descriptor[z * 4 + 1] = variance * 2.0;
-          descriptor[z * 4 + 2] = meanH * 2.5;
-          descriptor[z * 4 + 3] = meanV * 2.5;
-        }
-
-        let vecNorm = 0;
-        for (let i = 0; i < descriptor.length; i++) {
-          vecNorm += descriptor[i] * descriptor[i];
-        }
-        vecNorm = Math.sqrt(vecNorm) || 1;
-        for (let i = 0; i < descriptor.length; i++) {
-          descriptor[i] /= vecNorm;
-        }
-
-        resolve(descriptor);
-      } catch (err) {
-        reject(err);
-      }
-    };
-    img.onerror = () => reject(new Error("Failed to load image"));
-    img.src = imageSrc;
-  });
-}
-
-// Compare Biometrics with Strict Impersonation Protection
+// Compare Biometrics Strictly Using face-api.js Neural Models (No Fallback)
 export async function compareFaceBiometrics(liveDataUrl, registeredDataUrl) {
   if (!registeredDataUrl) {
     return { match: false, confidence: 0, error: "NO_REGISTERED_FACE" };
   }
 
+  const isLoaded = await ensureFaceApiLoaded();
+  if (!isLoaded || typeof faceapi === "undefined") {
+    return { match: false, confidence: 0, error: "FACE_MODELS_FAILED" };
+  }
+
   try {
-    // 1. Primary Engine: Deep Neural 128D Face Descriptor Comparison
-    const [desc1, desc2] = await Promise.all([
+    const [res1, res2] = await Promise.all([
       getDeepFaceDescriptor(liveDataUrl),
       getDeepFaceDescriptor(registeredDataUrl)
     ]);
 
-    if (desc1 && desc2) {
-      // Euclidean distance between 128-dimensional face embeddings
-      const distance = faceapi.euclideanDistance(desc1, desc2);
-      console.log("Deep Face Recognition Euclidean Distance:", distance);
-
-      // Deep Face Euclidean Benchmarks:
-      // Same Person: typically 0.15 - 0.42
-      // Different Person (Friend / Stranger): typically 0.60 - 1.10
-      // Official Threshold: distance < 0.48
-      const isMatch = distance < 0.48;
-
-      // Map distance to confidence percentage: distance 0.0 -> 99.4%, distance 0.48 -> 65%, distance 0.8 -> 20%
-      let confidence = Math.max(5.0, Math.min(99.4, (1.0 - (distance * 0.95)) * 100));
-      confidence = Math.round(confidence * 10) / 10;
-
-      return {
-        match: isMatch,
-        confidence: confidence,
-        euclideanDistance: Math.round(distance * 1000) / 1000,
-        method: "Neural 128D FaceRecognitionNet",
-        error: null
-      };
+    if (res1.error) {
+      return { match: false, confidence: 0, error: `LIVE_${res1.error}` };
+    }
+    if (res2.error) {
+      return { match: false, confidence: 0, error: `REGISTERED_${res2.error}` };
     }
 
-    // 2. Fallback Engine: High-Resolution Anatomical Grid Correlation
-    const [v1, v2] = await Promise.all([
-      extractBiometricSignature(liveDataUrl),
-      extractBiometricSignature(registeredDataUrl)
-    ]);
+    const distance = faceapi.euclideanDistance(res1.descriptor, res2.descriptor);
+    const isMatch = distance < 0.48;
 
-    let dotProduct = 0;
-    let sqDiff = 0;
-    for (let i = 0; i < v1.length; i++) {
-      dotProduct += v1[i] * v2[i];
-      const d = v1[i] - v2[i];
-      sqDiff += d * d;
-    }
-    const dist = Math.sqrt(sqDiff);
-
-    // Strict Fallback Condition: requires high structural agreement
-    const isMatch = dotProduct >= 0.78 && dist <= 0.65;
-    let confidence = Math.max(5.0, Math.min(99.4, ((dotProduct + 1) / 2) * 100));
+    let confidence = Math.max(5.0, Math.min(99.4, (1.0 - (distance * 0.95)) * 100));
     confidence = Math.round(confidence * 10) / 10;
 
     return {
       match: isMatch,
       confidence: confidence,
-      euclideanDistance: Math.round(dist * 1000) / 1000,
-      method: "Anatomical Feature Descriptor",
+      euclideanDistance: Math.round(distance * 1000) / 1000,
+      method: "Neural 128D FaceRecognitionNet",
       error: null
     };
   } catch (e) {
-    console.error("Biometric comparison error:", e);
-    return { match: false, confidence: 0, error: e.message };
+    return { match: false, confidence: 0, error: e.message || "BIOMETRIC_ERROR" };
   }
 }
 
 // ============================================================
-// CAMERA & BIOMETRIC SCANNER HUD
+// CAMERA & BIOMETRIC SCANNER HUD WITH ACTIVE LIVENESS DETECTION
 // ============================================================
+
+function computeEyeAspectRatio(eye) {
+  const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+  const v1 = dist(eye[1], eye[5]);
+  const v2 = dist(eye[2], eye[4]);
+  const h = Math.max(1, dist(eye[0], eye[3]));
+  return (v1 + v2) / (2 * h);
+}
 
 export async function openScannerModal() {
   if (!currentUser) {
@@ -426,12 +621,10 @@ export async function openScannerModal() {
     return;
   }
 
-  // Reload profile to guarantee we have the latest registered face photo
   if (!studentProfile?.photoDataUrl) {
-    await fetchStudentProfile(currentUser.email);
+    await fetchStudentProfile(currentUser.email, currentUser.uid);
   }
 
-  // CHECK: Does this student have an enrolled face photo?
   if (!studentProfile?.photoDataUrl) {
     playSoundFeedback("error");
     showToast("No Registered Face ID found! You must enroll your official Face ID before marking attendance.", "warning");
@@ -445,6 +638,9 @@ export async function openScannerModal() {
   modal.classList.add("active");
   capturedPhotoData = null;
   latestFaceMatchScore = 0;
+  latestFaceMatchSuccess = false;
+  livenessVerified = false;
+  singleFaceVisible = false;
 
   const video = document.getElementById("cameraVideo");
   const previewImg = document.getElementById("previewImage");
@@ -453,17 +649,33 @@ export async function openScannerModal() {
   const submitBtn = document.getElementById("confirmAttendanceBtn");
   const retryBtn = document.getElementById("retryPhotoBtn");
   const compareBox = document.getElementById("biometricCompareBox");
+  const livenessStatusPill = document.getElementById("livenessStatusPill");
+  const multiFaceWarn = document.getElementById("multiFaceAlertBox");
+  const pinInput = document.getElementById("scannerSessionPinInput");
 
   if (previewImg) previewImg.style.display = "none";
   if (video) video.style.display = "block";
   if (hudOverlay) hudOverlay.style.display = "flex";
-  if (snapBtn) snapBtn.style.display = "inline-flex";
-  if (submitBtn) submitBtn.style.display = "none";
+  if (snapBtn) {
+    snapBtn.style.display = "inline-flex";
+    snapBtn.disabled = true;
+  }
+  if (submitBtn) {
+    submitBtn.style.display = "none";
+    submitBtn.disabled = true;
+  }
   if (retryBtn) retryBtn.style.display = "none";
   if (compareBox) compareBox.style.display = "none";
+  if (multiFaceWarn) multiFaceWarn.style.display = "none";
+  if (pinInput) pinInput.value = "";
 
-  const statusText = document.getElementById("hudStatusText");
-  if (statusText) statusText.textContent = "Position face in oval to compare with registered ID...";
+  if (livenessStatusPill) {
+    livenessStatusPill.innerHTML = `<i class="fas fa-spinner fa-spin"></i> Loading face detection models...`;
+    livenessStatusPill.className = "liveness-pill pending";
+  }
+
+  await Promise.all([loadClassroomConfig(), loadActiveStudentSessions()]);
+  fetchStudentCurrentLocation();
 
   try {
     cameraStream = await navigator.mediaDevices.getUserMedia({
@@ -472,19 +684,145 @@ export async function openScannerModal() {
     });
     if (video) {
       video.srcObject = cameraStream;
-      video.play();
+      await video.play();
+      startLivenessDetectionLoop(video);
     }
   } catch (err) {
     console.error("Camera access error:", err);
-    showToast("Unable to access camera. Please allow browser webcam permissions.", "error");
+    showToast("Unable to access camera. Please allow webcam permissions.", "error");
+  }
+}
+
+// Active Real-Time Blink (Open -> Closed -> Open) & Single-Face Detection Loop
+async function startLivenessDetectionLoop(video) {
+  if (livenessDetectionLoop) clearInterval(livenessDetectionLoop);
+
+  const statusPill = document.getElementById("livenessStatusPill");
+  const multiFaceWarn = document.getElementById("multiFaceAlertBox");
+  const snapBtn = document.getElementById("snapPhotoBtn");
+  const submitBtn = document.getElementById("confirmAttendanceBtn");
+
+  const modelsReady = await ensureFaceApiLoaded();
+  if (!modelsReady || typeof faceapi === "undefined") {
+    livenessVerified = false;
+    singleFaceVisible = false;
+    if (snapBtn) snapBtn.disabled = true;
+    if (submitBtn) submitBtn.disabled = true;
+    if (statusPill) {
+      statusPill.innerHTML = `<i class="fas fa-triangle-exclamation"></i> Face recognition models failed to load. Attendance blocked.`;
+      statusPill.className = "liveness-pill error";
+    }
+    showToast("Error: Face recognition models failed to load. Please check your connection and reload.", "error");
+    return;
   }
 
-  fetchStudentCurrentLocation();
+  if (statusPill) {
+    statusPill.innerHTML = `<i class="fas fa-eye"></i> Look at camera (eyes open), then blink once`;
+    statusPill.className = "liveness-pill pending";
+  }
+
+  let blinkState = "WAIT_OPEN"; // WAIT_OPEN -> WAIT_CLOSED -> WAIT_REOPEN -> VERIFIED
+  let baselineEAR = 0;
+  let isDetectingFrame = false;
+
+  livenessDetectionLoop = setInterval(async () => {
+    if (!cameraStream || video.paused || video.ended || isDetectingFrame) return;
+    isDetectingFrame = true;
+
+    try {
+      const detections = await faceapi
+        .detectAllFaces(video, new faceapi.TinyFaceDetectorOptions({ inputSize: 320, scoreThreshold: 0.35 }))
+        .withFaceLandmarks();
+
+      if (detections.length > 1) {
+        singleFaceVisible = false;
+        if (multiFaceWarn) multiFaceWarn.style.display = "flex";
+        if (snapBtn) snapBtn.disabled = true;
+        if (submitBtn) submitBtn.disabled = true;
+        if (statusPill) {
+          statusPill.innerHTML = `<i class="fas fa-triangle-exclamation"></i> Multiple Faces Detected! Only 1 face permitted`;
+          statusPill.className = "liveness-pill error";
+        }
+        return;
+      }
+
+      if (multiFaceWarn) multiFaceWarn.style.display = "none";
+
+      if (detections.length === 0) {
+        singleFaceVisible = false;
+        if (snapBtn) snapBtn.disabled = true;
+        if (statusPill && !livenessVerified) {
+          statusPill.innerHTML = `<i class="fas fa-user-slash"></i> No face detected — align 1 face in frame`;
+          statusPill.className = "liveness-pill pending";
+        } else if (statusPill && livenessVerified) {
+          statusPill.innerHTML = `<i class="fas fa-triangle-exclamation"></i> Blink verified, waiting for 1 face in frame`;
+          statusPill.className = "liveness-pill pending";
+        }
+        return;
+      }
+
+      // Exactly 1 face detected
+      singleFaceVisible = true;
+      const landmarks = detections[0].landmarks;
+      const leftEAR = computeEyeAspectRatio(landmarks.getLeftEye());
+      const rightEAR = computeEyeAspectRatio(landmarks.getRightEye());
+      const avgEAR = (leftEAR + rightEAR) / 2;
+
+      if (blinkState === "WAIT_OPEN") {
+        if (avgEAR >= 0.23) {
+          baselineEAR = Math.max(baselineEAR, avgEAR);
+          blinkState = "WAIT_CLOSED";
+          if (statusPill) {
+            statusPill.innerHTML = `<i class="fas fa-eye"></i> Eyes open detected — please blink once now`;
+            statusPill.className = "liveness-pill pending";
+          }
+        }
+      } else if (blinkState === "WAIT_CLOSED") {
+        if (avgEAR >= 0.23) {
+          baselineEAR = Math.max(baselineEAR, avgEAR);
+        }
+        const closedThreshold = Math.min(0.22, Math.max(0.18, baselineEAR * 0.78));
+        if (avgEAR < closedThreshold) {
+          blinkState = "WAIT_REOPEN";
+          if (statusPill) {
+            statusPill.innerHTML = `<i class="fas fa-eye-slash"></i> Blink detected — open your eyes...`;
+            statusPill.className = "liveness-pill pending";
+          }
+        }
+      } else if (blinkState === "WAIT_REOPEN") {
+        const reopenThreshold = Math.max(0.23, baselineEAR * 0.86);
+        if (avgEAR >= reopenThreshold) {
+          blinkState = "VERIFIED";
+          livenessVerified = true;
+        }
+      }
+
+      if (livenessVerified && singleFaceVisible) {
+        if (snapBtn) snapBtn.disabled = false;
+        if (statusPill) {
+          statusPill.innerHTML = `<i class="fas fa-circle-check"></i> Blink &amp; Single Face Verified — Ready to Capture`;
+          statusPill.className = "liveness-pill verified";
+        }
+      } else {
+        if (snapBtn) snapBtn.disabled = true;
+      }
+    } catch (e) {
+      singleFaceVisible = false;
+      if (snapBtn) snapBtn.disabled = true;
+    } finally {
+      isDetectingFrame = false;
+    }
+  }, 180);
 }
 
 export function closeScannerModal() {
   const modal = document.getElementById("scannerModal");
   if (modal) modal.classList.remove("active");
+
+  if (livenessDetectionLoop) {
+    clearInterval(livenessDetectionLoop);
+    livenessDetectionLoop = null;
+  }
 
   if (cameraStream) {
     cameraStream.getTracks().forEach(track => track.stop());
@@ -506,6 +844,12 @@ export async function captureSnapshot() {
   const matchBar = document.getElementById("faceMatchProgressBar");
   const matchText = document.getElementById("faceMatchScoreText");
 
+  if (!livenessVerified || !singleFaceVisible) {
+    showToast("Complete the blink liveness check with exactly 1 face in frame before capturing.", "warning");
+    if (snapBtn) snapBtn.disabled = true;
+    return;
+  }
+
   if (!video || !canvas) return;
 
   const vW = video.videoWidth || 640;
@@ -517,7 +861,6 @@ export async function captureSnapshot() {
   canvas.width = 400;
   canvas.height = 400;
   const ctx = canvas.getContext("2d");
-  // Precise square center crop
   ctx.drawImage(video, startX, startY, cropSize, cropSize, 0, 0, 400, 400);
 
   capturedPhotoData = canvas.toDataURL("image/jpeg", 0.90);
@@ -528,11 +871,17 @@ export async function captureSnapshot() {
   }
   if (video) video.style.display = "none";
   if (hudOverlay) hudOverlay.style.display = "none";
-  if (snapBtn) snapBtn.style.display = "none";
+  if (snapBtn) {
+    snapBtn.style.display = "none";
+    snapBtn.disabled = true;
+  }
+  if (submitBtn) {
+    submitBtn.style.display = "none";
+    submitBtn.disabled = true;
+  }
 
   playSoundFeedback("scan");
 
-  // STRICT COMPARISON: Compare Live Photo with ONLY the Registered Face Photo
   const registeredFace = studentProfile?.photoDataUrl;
   
   if (!registeredFace) {
@@ -558,25 +907,56 @@ export async function captureSnapshot() {
       }
     }
     if (matchText) {
-      if (result.match) {
-        matchText.innerHTML = `<span style="color: #34D399; font-weight: 700;"><i class="fas fa-shield-check"></i> Identity Verified (${result.confidence}% Match)</span>`;
+      if (result.error === "FACE_MODELS_FAILED") {
+        matchText.innerHTML = `<span style="color: #FB7185; font-weight: 700;"><i class="fas fa-triangle-exclamation"></i> Biometric models failed to load. Attendance cannot proceed.</span>`;
+      } else if (result.error) {
+        matchText.innerHTML = `<span style="color: #FB7185; font-weight: 700;"><i class="fas fa-triangle-exclamation"></i> Face verification error: ${escapeHtml(result.error)}</span>`;
+      } else if (result.match) {
+        matchText.innerHTML = `<span style="color: #34D399; font-weight: 700;"><i class="fas fa-shield-check"></i> Biometric Match Verified (${escapeHtml(result.confidence)}%)</span>`;
       } else {
-        matchText.innerHTML = `<span style="color: #FB7185; font-weight: 700;"><i class="fas fa-triangle-exclamation"></i> Biometric Mismatch (${result.confidence}% Match - Access Denied)</span>`;
+        matchText.innerHTML = `<span style="color: #FB7185; font-weight: 700;"><i class="fas fa-triangle-exclamation"></i> Face Biometric Mismatch (${escapeHtml(result.confidence)}%) - Impersonation Rejected</span>`;
       }
     }
   }
 
-  if (result.match) {
-    if (submitBtn) submitBtn.style.display = "inline-flex";
-    if (retryBtn) retryBtn.style.display = "inline-flex";
-    playSoundFeedback("success");
-    showToast(`Face Verified for ${studentProfile.studentName} (${studentProfile.usn}) with ${result.confidence}% match. Ready to submit.`, "success");
-  } else {
-    // REJECT: Face doesn't match registered student
-    if (submitBtn) submitBtn.style.display = "none";
+  if (result.error === "FACE_MODELS_FAILED") {
+    if (submitBtn) {
+      submitBtn.style.display = "none";
+      submitBtn.disabled = true;
+    }
     if (retryBtn) retryBtn.style.display = "inline-flex";
     playSoundFeedback("error");
-    showToast(`BIOMETRIC MISMATCH! The detected face does not match the registered Face ID for ${studentProfile.studentName} (${studentProfile.usn}). Attendance DENIED.`, "error");
+    showToast("Error: Face recognition models failed to load. Cannot verify identity.", "error");
+    return;
+  }
+
+  if (result.error) {
+    if (submitBtn) {
+      submitBtn.style.display = "none";
+      submitBtn.disabled = true;
+    }
+    if (retryBtn) retryBtn.style.display = "inline-flex";
+    playSoundFeedback("error");
+    showToast(`Face verification failed (${result.error}). Please retake with 1 clear face.`, "error");
+    return;
+  }
+
+  if (result.match && livenessVerified) {
+    if (submitBtn) {
+      submitBtn.style.display = "inline-flex";
+      submitBtn.disabled = false;
+    }
+    if (retryBtn) retryBtn.style.display = "inline-flex";
+    playSoundFeedback("success");
+    showToast(`Face Verified for ${studentProfile.studentName} with ${result.confidence}% match.`, "success");
+  } else {
+    if (submitBtn) {
+      submitBtn.style.display = "none";
+      submitBtn.disabled = true;
+    }
+    if (retryBtn) retryBtn.style.display = "inline-flex";
+    playSoundFeedback("error");
+    showToast(`BIOMETRIC MISMATCH! Face does not match registered Face ID for ${studentProfile.studentName}.`, "error");
   }
 }
 
@@ -592,19 +972,34 @@ export function retrySnapshot() {
   if (previewImg) previewImg.style.display = "none";
   if (video) video.style.display = "block";
   if (hudOverlay) hudOverlay.style.display = "flex";
-  if (snapBtn) snapBtn.style.display = "inline-flex";
-  if (submitBtn) submitBtn.style.display = "none";
+  if (snapBtn) {
+    snapBtn.style.display = "inline-flex";
+    snapBtn.disabled = true;
+  }
+  if (submitBtn) {
+    submitBtn.style.display = "none";
+    submitBtn.disabled = true;
+  }
   if (retryBtn) retryBtn.style.display = "none";
   if (compareBox) compareBox.style.display = "none";
+
   capturedPhotoData = null;
   latestFaceMatchSuccess = false;
   latestFaceMatchScore = 0;
+  livenessVerified = false;
+  singleFaceVisible = false;
+
+  if (video && cameraStream) {
+    startLivenessDetectionLoop(video);
+  }
 }
 
-// Fetch Student Geolocation
-export function fetchStudentCurrentLocation() {
+// Fetch Student Geolocation (NEVER falls back to classroom coordinates)
+export function fetchStudentCurrentLocation(callback) {
   if (!navigator.geolocation) {
-    showToast("Geolocation is not supported by your browser.", "warning");
+    currentStudentPosition = null;
+    lastGpsError = "Geolocation is not supported by your browser.";
+    if (callback) callback(null, lastGpsError);
     return;
   }
 
@@ -615,113 +1010,235 @@ export function fetchStudentCurrentLocation() {
         longitude: pos.coords.longitude,
         accuracy: pos.coords.accuracy
       };
+      lastGpsError = null;
+      if (callback) callback(currentStudentPosition, null);
     },
     (err) => {
-      currentStudentPosition = {
-        latitude: CLASSROOM_CONFIG.lat,
-        longitude: CLASSROOM_CONFIG.lng,
-        accuracy: 10
-      };
+      currentStudentPosition = null;
+      if (err.code === 1) {
+        lastGpsError = "Location permission denied. Enable GPS access to mark attendance.";
+      } else if (err.code === 2) {
+        lastGpsError = "GPS location unavailable. Turn on device location services.";
+      } else if (err.code === 3) {
+        lastGpsError = "GPS request timed out. Please move near a window and try again.";
+      } else {
+        lastGpsError = "Unable to obtain GPS location: " + err.message;
+      }
+      if (callback) callback(null, lastGpsError);
     },
-    { enableHighAccuracy: true, timeout: 10000 }
+    { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 }
   );
 }
 
+function getFreshGpsPosition() {
+  return new Promise((resolve) => {
+    fetchStudentCurrentLocation((pos, errMsg) => {
+      resolve({ pos, errMsg });
+    });
+  });
+}
+
 // ============================================================
-// SUBMIT ATTENDANCE WITH STRICT RADAR & BIOMETRICS
+// SUBMIT ATTENDANCE: SESSION, PIN, GPS RADIUS, BLINK & FACE MATCH
 // ============================================================
 
 export async function submitAttendance() {
-  if (!currentUser) {
-    showToast("Please log in first.", "error");
+  if (!currentUser || !studentProfile) {
+    showToast("Please sign in with a valid student profile first.", "error");
     return;
   }
 
-  if (!capturedPhotoData) {
-    showToast("Please capture a face photo first.", "error");
+  if (!livenessVerified) {
+    showToast("Blink liveness verification is required before submitting.", "error");
     return;
   }
 
-  if (!latestFaceMatchSuccess || latestFaceMatchScore < 50.0) {
-    showToast("Cannot submit: Biometric verification failed. Live face does not match the registered student.", "error");
+  if (!capturedPhotoData || !latestFaceMatchSuccess || latestFaceMatchScore < 50.0) {
+    showToast("Biometric verification failed. Live face does not match the registered student.", "error");
+    return;
+  }
+
+  const selectModal = document.getElementById("scannerSubjectSelect");
+  const selectedSessionId = selectModal ? selectModal.value.trim() : "";
+  if (!selectedSessionId) {
+    showToast("No active faculty session selected for your semester and section.", "error");
+    playSoundFeedback("error");
+    return;
+  }
+
+  const pinInput = document.getElementById("scannerSessionPinInput");
+  const enteredPin = pinInput ? pinInput.value.trim() : "";
+  if (!/^\d{6}$/.test(enteredPin)) {
+    showToast("Please enter the valid 6-digit Faculty Session PIN.", "error");
+    playSoundFeedback("error");
     return;
   }
 
   const submitBtn = document.getElementById("confirmAttendanceBtn");
   if (submitBtn) {
     submitBtn.disabled = true;
-    submitBtn.innerHTML = `<i class="fas fa-spinner fa-spin"></i> Checking Classroom Radar...`;
+    submitBtn.innerHTML = `<i class="fas fa-spinner fa-spin"></i> Verifying Check-in...`;
   }
 
   try {
-    const lat = currentStudentPosition ? currentStudentPosition.latitude : CLASSROOM_CONFIG.lat;
-    const lng = currentStudentPosition ? currentStudentPosition.longitude : CLASSROOM_CONFIG.lng;
-    
-    // Calculate Haversine distance from classroom center
-    const distance = getHaversineDistance(
-      CLASSROOM_CONFIG.lat,
-      CLASSROOM_CONFIG.lng,
-      lat,
-      lng
-    );
-
-    const isInsideClassroom = distance <= CLASSROOM_CONFIG.radiusMeters;
-
-    // STRICT LOCATION CHECK
-    if (!isInsideClassroom) {
+    // 1. Re-verify active, unexpired faculty session & semester/section match
+    const sessionSnap = await getDoc(doc(db, "live_sessions", selectedSessionId));
+    if (!sessionSnap.exists()) {
+      showToast("Selected class session no longer exists.", "error");
       playSoundFeedback("error");
-      
-      // Record failed attendance log in Firestore
-      await addDoc(collection(db, "attendance"), {
-        userId: currentUser.uid,
-        email: currentUser.email,
-        usn: studentProfile?.usn || "N/A",
-        studentName: studentProfile?.studentName || "Student",
-        date: serverTimestamp(),
-        status: "Failed (Out of Class Area)",
-        faceDetected: true,
-        faceMatch: latestFaceMatchScore,
-        latitude: lat,
-        longitude: lng,
-        distanceFromClass: Math.round(distance),
-        verifiedMethod: "GPS Radar Rejection",
-        failureReason: `Outside classroom radius (${Math.round(distance)}m > ${CLASSROOM_CONFIG.radiusMeters}m)`
-      });
-
-      showToast(`ATTENDANCE FAILURE: You are out of class location (${Math.round(distance)}m away). Attendance NOT marked.`, "error");
-      closeScannerModal();
       return;
     }
 
-    // SUCCESS - Record Present Attendance with verified face match
-    await addDoc(collection(db, "attendance"), {
+    const sessionData = sessionSnap.data();
+    const nowMs = Date.now();
+    if (sessionData.status !== "ACTIVE" || typeof sessionData.expiresAt !== "number" || nowMs > sessionData.expiresAt) {
+      showToast("This faculty session has expired or been closed.", "error");
+      playSoundFeedback("error");
+      return;
+    }
+
+    const stuSem = String(studentProfile.semester || "").trim().toUpperCase();
+    const stuSec = String(studentProfile.section || "").trim().toUpperCase();
+    const sessSem = String(sessionData.semester || "").trim().toUpperCase();
+    const sessSec = String(sessionData.section || "").trim().toUpperCase();
+    if (stuSem !== sessSem || stuSec !== sessSec) {
+      showToast(`Session is for Sem ${sessSem}-${sessSec}, which does not match your profile (Sem ${stuSem}-${stuSec}).`, "error");
+      playSoundFeedback("error");
+      return;
+    }
+
+    // 2. Prevent duplicates using deterministic sessionId_uid document ID
+    const attendanceDocId = `${selectedSessionId}_${currentUser.uid}`;
+    const existingSnap = await getDoc(doc(db, "attendance", attendanceDocId));
+    if (existingSnap.exists()) {
+      showToast(`You have already marked attendance for [${sessionData.subject}] in this session.`, "warning");
+      playSoundFeedback("error");
+      return;
+    }
+
+    // 3. Load latest classroom coordinates from Firestore and require live accurate GPS inside radius
+    await loadClassroomConfig();
+    const { pos, errMsg } = await getFreshGpsPosition();
+    if (!pos) {
+      playSoundFeedback("error");
+      showToast(errMsg || "GPS location unavailable. Attendance blocked.", "error");
+      return;
+    }
+
+    if (!Number.isFinite(pos.accuracy) || pos.accuracy > MAX_GPS_ACCURACY_METERS) {
+      playSoundFeedback("error");
+      showToast(`GPS accuracy is too low (±${Math.round(pos.accuracy || 0)}m). Required accuracy is ≤ ${MAX_GPS_ACCURACY_METERS}m.`, "error");
+      return;
+    }
+
+    const distance = getHaversineDistance(
+      CLASSROOM_CONFIG.lat,
+      CLASSROOM_CONFIG.lng,
+      pos.latitude,
+      pos.longitude
+    );
+
+    if (distance > CLASSROOM_CONFIG.radiusMeters) {
+      playSoundFeedback("error");
+      showToast(`Out of classroom radius (${Math.round(distance)}m away from ${CLASSROOM_CONFIG.name}; allowed ${CLASSROOM_CONFIG.radiusMeters}m). Attendance blocked.`, "error");
+      return;
+    }
+
+    // 4. Mark Present vs Late based on minutes elapsed since session started
+    const sessionStartMs = typeof sessionData.startMillis === "number" ? sessionData.startMillis : nowMs;
+    const minutesSinceStart = Math.max(0, (nowMs - sessionStartMs) / 60000);
+    const finalStatus = minutesSinceStart > LATE_AFTER_MINUTES ? "Late" : "Present";
+
+    const attendanceRecord = {
+      sessionId: selectedSessionId,
+      sessionPin: enteredPin,
       userId: currentUser.uid,
       email: currentUser.email,
-      usn: studentProfile?.usn || "N/A",
-      studentName: studentProfile?.studentName || "Student",
+      usn: studentProfile.usn || studentProfile.id,
+      studentName: studentProfile.studentName || "Student",
+      semester: stuSem,
+      section: stuSec,
+      subject: sessionData.subject,
       date: serverTimestamp(),
-      status: "Present",
+      status: finalStatus,
+      minutesSinceSessionStart: Math.round(minutesSinceStart * 10) / 10,
       faceDetected: true,
       faceMatch: latestFaceMatchScore,
-      latitude: lat,
-      longitude: lng,
+      latitude: pos.latitude,
+      longitude: pos.longitude,
+      gpsAccuracy: Math.round(pos.accuracy),
       distanceFromClass: Math.round(distance),
-      verifiedMethod: "Registered Biometric Face Match + Classroom Radar",
-      photoDataUrl: capturedPhotoData ? capturedPhotoData.substring(0, 100) + "..." : ""
-    });
+      verifiedMethod: "Face Biometrics + Blink Liveness + GPS Geofence + Session PIN"
+    };
+
+    // 5. Create attendance/{sessionId_uid} — Firestore rules verify PIN, active unexpired session, and sem/sec
+    await setDoc(doc(db, "attendance", attendanceDocId), attendanceRecord);
 
     playSoundFeedback("success");
-    showToast(`Attendance marked successfully! Status: Present (Verified: ${latestFaceMatchScore}% match, Distance: ${Math.round(distance)}m)`, "success");
+    showToast(`Attendance marked successfully! Status: ${finalStatus} (${latestFaceMatchScore}% Face Match)`, "success");
     closeScannerModal();
   } catch (error) {
-    console.error("Error submitting attendance:", error);
-    showToast("Failed to record attendance: " + error.message, "error");
+    playSoundFeedback("error");
+    if (error?.code === "permission-denied") {
+      showToast("Attendance rejected: Invalid Session PIN, expired session, duplicate check-in, or semester/section mismatch.", "error");
+    } else {
+      showToast("Failed to submit attendance: " + (error?.message || "Unknown error"), "error");
+    }
   } finally {
     if (submitBtn) {
-      submitBtn.disabled = false;
+      submitBtn.disabled = !latestFaceMatchSuccess;
       submitBtn.innerHTML = `<i class="fas fa-check-circle"></i> Confirm & Mark Present`;
     }
   }
+}
+
+// ============================================================
+// DIGITAL STUDENT ID CARD MODAL GENERATOR
+// ============================================================
+
+export function openStudentIdCardModal() {
+  const modal = document.getElementById("studentIdCardModal");
+  if (!modal || !studentProfile) {
+    showToast("Please ensure student profile is loaded.", "warning");
+    return;
+  }
+
+  modal.classList.add("active");
+
+  document.getElementById("idCardStudentName").textContent = studentProfile.studentName || currentUser.email.split("@")[0];
+  document.getElementById("idCardUsn").textContent = studentProfile.usn || studentProfile.id || "USN-101";
+  document.getElementById("idCardDept").textContent = `${studentProfile.department || "CSE"} (Sem ${studentProfile.semester || "1"})`;
+  document.getElementById("idCardCollege").textContent = studentProfile.collegeName || "Smart Attendance Institute";
+  document.getElementById("idCardEmail").textContent = studentProfile.email || currentUser.email;
+
+  const photoEl = document.getElementById("idCardPhoto");
+  if (photoEl) {
+    if (studentProfile.photoDataUrl) {
+      photoEl.src = studentProfile.photoDataUrl;
+      photoEl.style.display = "block";
+    } else {
+      photoEl.style.display = "none";
+    }
+  }
+
+  // Generate QR Code on ID Card
+  const qrContainer = document.getElementById("idCardQrCode");
+  if (qrContainer && typeof QRCode !== "undefined") {
+    qrContainer.innerHTML = "";
+    new QRCode(qrContainer, {
+      text: `SMART-ID:${studentProfile.usn || studentProfile.id}:${studentProfile.email}`,
+      width: 90,
+      height: 90,
+      colorDark: "#1E3A8A",
+      colorLight: "#FFFFFF",
+      correctLevel: QRCode.CorrectLevel.M
+    });
+  }
+}
+
+export function closeStudentIdCardModal() {
+  const modal = document.getElementById("studentIdCardModal");
+  if (modal) modal.classList.remove("active");
 }
 
 // ============================================================
@@ -729,6 +1246,13 @@ export async function submitAttendance() {
 // ============================================================
 
 export async function openEnrollFaceModal() {
+  // Security Check: If Face ID is already registered and locked, prevent student from changing it!
+  if (studentProfile?.photoDataUrl && studentProfile?.faceIdLocked !== false) {
+    playSoundFeedback("error");
+    showToast("Face ID is locked! You cannot change your Face ID once registered. Only an Administrator can reset or modify your biometric photo.", "error");
+    return;
+  }
+
   const modal = document.getElementById("enrollFaceModal");
   if (!modal) return;
 
@@ -832,63 +1356,22 @@ export async function submitEnrollFace() {
 // LIVE CLASSROOM RADAR & GEOFENCE MODAL
 // ============================================================
 
-export function openLocationModal() {
+export async function openLocationModal() {
   const modal = document.getElementById("locationModal");
   if (!modal) return;
 
   modal.classList.add("active");
 
-  const latText = document.getElementById("currentLatText");
-  const lngText = document.getElementById("currentLngText");
-  const statusText = document.getElementById("geoStatusText");
-  const radarBox = document.getElementById("classroomRadarBox");
-  const radarTarget = document.getElementById("radarBlipTarget");
-  const radarDistText = document.getElementById("radarDistanceMeters");
+  await loadClassroomConfig();
+  renderLocationModalData();
 
-  const lat = currentStudentPosition ? currentStudentPosition.latitude : CLASSROOM_CONFIG.lat;
-  const lng = currentStudentPosition ? currentStudentPosition.longitude : CLASSROOM_CONFIG.lng;
+  // Actively fetch fresh GPS position and refresh view
+  fetchStudentCurrentLocation(() => {
+    renderLocationModalData();
+  });
+}
 
-  if (latText) latText.textContent = lat.toFixed(6);
-  if (lngText) lngText.textContent = lng.toFixed(6);
-
-  const dist = getHaversineDistance(CLASSROOM_CONFIG.lat, CLASSROOM_CONFIG.lng, lat, lng);
-  const isInside = dist <= CLASSROOM_CONFIG.radiusMeters;
-
-  if (radarDistText) radarDistText.textContent = `${Math.round(dist)}m`;
-
-  if (radarBox) {
-    if (isInside) radarBox.classList.remove("out-of-range");
-    else radarBox.classList.add("out-of-range");
-  }
-
-  if (radarTarget) {
-    if (isInside) radarTarget.classList.remove("out-of-range");
-    else radarTarget.classList.add("out-of-range");
-  }
-
-  if (statusText) {
-    if (isInside) {
-      statusText.innerHTML = `
-        <div style="color: #34D399; font-weight: 700; font-size: 1.05rem;">
-          <i class="fas fa-circle-check"></i> INSIDE CLASSROOM ZONE (${Math.round(dist)}m from center)
-        </div>
-        <div style="font-size: 0.85rem; color: var(--text-muted); margin-top: 4px;">
-          Classroom radar verified. You are authorized to mark attendance.
-        </div>
-      `;
-    } else {
-      statusText.innerHTML = `
-        <div style="color: #FB7185; font-weight: 700; font-size: 1.05rem;">
-          <i class="fas fa-triangle-exclamation"></i> OUT OF CLASS LOCATION (${Math.round(dist)}m away)
-        </div>
-        <div style="font-size: 0.85rem; color: #FDA4AF; margin-top: 4px;">
-          Allowed radius is ${CLASSROOM_CONFIG.radiusMeters}m. Attendance will FAIL if you are not inside the classroom.
-        </div>
-      `;
-    }
-  }
-
-  // Initialize Leaflet Map
+function renderStudentLeafletMap(lat, lng, isInside, hasFix) {
   setTimeout(() => {
     const mapContainer = document.getElementById("studentLeafletMap");
     if (!mapContainer || typeof L === "undefined") return;
@@ -903,20 +1386,105 @@ export function openLocationModal() {
       attribution: "&copy; OpenStreetMap contributors"
     }).addTo(studentLocationMap);
 
-    // Student Marker
-    L.marker([lat, lng])
-      .addTo(studentLocationMap)
-      .bindPopup("<b>Your GPS Position</b>")
-      .openPopup();
+    if (hasFix) {
+      L.marker([lat, lng])
+        .addTo(studentLocationMap)
+        .bindPopup("<b>Your Current GPS Position</b>")
+        .openPopup();
+    }
 
-    // Classroom Geofence Circle
     L.circle([CLASSROOM_CONFIG.lat, CLASSROOM_CONFIG.lng], {
       color: isInside ? "#10B981" : "#EF4444",
       fillColor: isInside ? "#34D399" : "#F87171",
       fillOpacity: 0.25,
       radius: CLASSROOM_CONFIG.radiusMeters
-    }).addTo(studentLocationMap).bindPopup(`<b>${CLASSROOM_CONFIG.name}</b><br/>Max Radius: ${CLASSROOM_CONFIG.radiusMeters}m`);
-  }, 200);
+    }).addTo(studentLocationMap).bindPopup(`<b>${escapeHtml(CLASSROOM_CONFIG.name)}</b><br/>Max Radius: ${escapeHtml(CLASSROOM_CONFIG.radiusMeters)}m`);
+  }, 150);
+}
+
+function renderLocationModalData() {
+  const latText = document.getElementById("currentLatText");
+  const lngText = document.getElementById("currentLngText");
+  const statusText = document.getElementById("geoStatusText");
+  const radarBox = document.getElementById("classroomRadarBox");
+  const radarTarget = document.getElementById("radarBlipTarget");
+  const radarDistText = document.getElementById("radarDistanceMeters");
+
+  if (!currentStudentPosition) {
+    if (latText) latText.textContent = "Unavailable";
+    if (lngText) lngText.textContent = "Unavailable";
+    if (radarDistText) radarDistText.textContent = "--";
+    if (radarBox) radarBox.classList.add("out-of-range");
+    if (radarTarget) radarTarget.classList.add("out-of-range");
+    if (statusText) {
+      statusText.innerHTML = `
+        <div style="color: #FB7185; font-weight: 700; font-size: 1.05rem;">
+          <i class="fas fa-triangle-exclamation"></i> GPS UNAVAILABLE — ATTENDANCE BLOCKED
+        </div>
+        <div style="font-size: 0.85rem; color: #FDA4AF; margin-top: 4px;">
+          ${escapeHtml(lastGpsError || "Waiting for device GPS fix. Enable location permission to verify classroom proximity.")}
+        </div>
+      `;
+    }
+    renderStudentLeafletMap(CLASSROOM_CONFIG.lat, CLASSROOM_CONFIG.lng, false, false);
+    return;
+  }
+
+  const lat = currentStudentPosition.latitude;
+  const lng = currentStudentPosition.longitude;
+  const accuracy = currentStudentPosition.accuracy;
+
+  if (latText) latText.textContent = lat.toFixed(6);
+  if (lngText) lngText.textContent = lng.toFixed(6);
+
+  const dist = getHaversineDistance(CLASSROOM_CONFIG.lat, CLASSROOM_CONFIG.lng, lat, lng);
+  const accuracyOk = Number.isFinite(accuracy) && accuracy <= MAX_GPS_ACCURACY_METERS;
+  const isInside = accuracyOk && (dist <= CLASSROOM_CONFIG.radiusMeters);
+
+  if (radarDistText) radarDistText.textContent = `${Math.round(dist)}m`;
+
+  if (radarBox) {
+    if (isInside) radarBox.classList.remove("out-of-range");
+    else radarBox.classList.add("out-of-range");
+  }
+
+  if (radarTarget) {
+    if (isInside) radarTarget.classList.remove("out-of-range");
+    else radarTarget.classList.add("out-of-range");
+  }
+
+  if (statusText) {
+    if (!accuracyOk) {
+      statusText.innerHTML = `
+        <div style="color: #F59E0B; font-weight: 700; font-size: 1.05rem;">
+          <i class="fas fa-triangle-exclamation"></i> GPS TOO INACCURATE (±${Math.round(accuracy || 0)}m)
+        </div>
+        <div style="font-size: 0.85rem; color: var(--text-muted); margin-top: 4px;">
+          Accuracy must be ≤ ${MAX_GPS_ACCURACY_METERS}m to mark attendance. Move near a window or enable precise GPS.
+        </div>
+      `;
+    } else if (isInside) {
+      statusText.innerHTML = `
+        <div style="color: #34D399; font-weight: 700; font-size: 1.05rem;">
+          <i class="fas fa-circle-check"></i> INSIDE CLASSROOM ZONE (${Math.round(dist)}m from center, ±${Math.round(accuracy)}m accuracy)
+        </div>
+        <div style="font-size: 0.85rem; color: var(--text-muted); margin-top: 4px;">
+          Classroom radar verified within ${escapeHtml(CLASSROOM_CONFIG.radiusMeters)}m.
+        </div>
+      `;
+    } else {
+      statusText.innerHTML = `
+        <div style="color: #FB7185; font-weight: 700; font-size: 1.05rem;">
+          <i class="fas fa-triangle-exclamation"></i> OUT OF CLASS LOCATION (${Math.round(dist)}m away)
+        </div>
+        <div style="font-size: 0.85rem; color: #FDA4AF; margin-top: 4px;">
+          Target: ${escapeHtml(CLASSROOM_CONFIG.name)} [${CLASSROOM_CONFIG.lat.toFixed(5)}, ${CLASSROOM_CONFIG.lng.toFixed(5)}]. Allowed radius: ${escapeHtml(CLASSROOM_CONFIG.radiusMeters)}m.
+        </div>
+      `;
+    }
+  }
+
+  renderStudentLeafletMap(lat, lng, isInside, true);
 }
 
 export function closeLocationModal() {
