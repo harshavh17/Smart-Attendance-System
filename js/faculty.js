@@ -20,9 +20,10 @@ import {
   updateDoc
 } from "./firebase-config.js";
 import { showToast, currentUser, playSoundFeedback, facultyProfile } from "./auth.js";
-import { escapeHtml } from "./utils.js";
+import { escapeHtml, isWithinScheduledWindow } from "./utils.js";
 
 let facultySessionsUnsubscribe = null;
+let facultySchedulesUnsubscribe = null;
 let facultyRosterUnsubscribe = null;
 let activeSessionData = null;
 let activeSessionId = null;
@@ -44,48 +45,56 @@ export function initFacultyDashboard() {
   listenToActiveSessions();
 }
 
-// Load Schedules assigned to or available for this Faculty
-export async function loadFacultySchedules() {
+function isScheduleAssignedToCurrentFaculty(s) {
+  const myUid = currentUser?.uid || "";
+  const myEmail = (currentUser?.email || "").toLowerCase();
+  const myFacId = (facultyProfile?.facultyId || facultyProfile?.id || "").toUpperCase();
+  const myName = (facultyProfile?.name || "").toLowerCase().trim();
+
+  if (s.facultyUid || s.facultyId || s.facultyEmail) {
+    if (myUid && s.facultyUid === myUid) return true;
+    if (myFacId && String(s.facultyId || "").toUpperCase() === myFacId) return true;
+    if (myEmail && String(s.facultyEmail || "").toLowerCase() === myEmail) return true;
+    return false;
+  }
+  return !!(myName && String(s.faculty || "").toLowerCase().trim() === myName);
+}
+
+// Load Schedules assigned to this registered Faculty (strictly from Admin class_schedules)
+export function loadFacultySchedules() {
   const selectEl = document.getElementById("facultySubjectSelect");
   if (!selectEl) return;
 
-  try {
-    const q = query(collection(db, "class_schedules"));
-    const snap = await getDocs(q);
+  if (facultySchedulesUnsubscribe) facultySchedulesUnsubscribe();
 
-    let html = `<option value="">-- Select Ongoing Subject / Course --</option>`;
-    if (!snap.empty) {
-      snap.docs.forEach(d => {
-        const s = d.data();
-        const subj = escapeHtml(s.subject || "Course");
-        const room = escapeHtml(s.room || "101");
-        const sem = escapeHtml(s.semester || "1");
-        const sec = escapeHtml(s.section || "A");
-        const time = escapeHtml(s.startTime || "09:00 AM");
-        html += `<option value="${subj}" data-room="${room}" data-sem="${sem}" data-sec="${sec}" data-time="${time}">${subj} (Sem ${sem}-${sec} • Room ${room})</option>`;
-      });
-    } else {
-      // Default academic syllabus fallback courses
-      html += `
-        <option value="Artificial Intelligence (CS701)" data-room="Lab 302" data-sem="7" data-sec="A" data-time="09:00 AM">Artificial Intelligence (Sem 7-A • Lab 302)</option>
-        <option value="Machine Learning (CS601)" data-room="Room 204" data-sem="6" data-sec="A" data-time="10:30 AM">Machine Learning (Sem 6-A • Room 204)</option>
-        <option value="Computer Networks (CS502)" data-room="Room 105" data-sem="5" data-sec="B" data-time="11:45 AM">Computer Networks (Sem 5-B • Room 105)</option>
-        <option value="Cloud Computing (CS603)" data-room="Seminar Hall 1" data-sem="6" data-sec="A" data-time="02:00 PM">Cloud Computing (Sem 6-A • Seminar Hall 1)</option>
-        <option value="Database Management (CS403)" data-room="Lab 102" data-sem="4" data-sec="A" data-time="03:15 PM">Database Management (Sem 4-A • Lab 102)</option>
-      `;
-    }
+  const q = query(collection(db, "class_schedules"));
+  facultySchedulesUnsubscribe = onSnapshot(q, (snap) => {
+    const mySchedules = snap.docs
+      .map(d => ({ id: d.id, ...d.data() }))
+      .filter(isScheduleAssignedToCurrentFaculty);
+
+    let html = mySchedules.length > 0
+      ? `<option value="">-- Select Your Scheduled Subject / Course --</option>`
+      : `<option value="">-- No classes assigned to your faculty profile yet --</option>`;
+
+    mySchedules.forEach(s => {
+      const schedId = escapeHtml(s.id);
+      const subj = escapeHtml(s.subject || "Course");
+      const room = escapeHtml(s.room || "101");
+      const sem = escapeHtml(s.semester || "1");
+      const sec = escapeHtml(s.section || "A");
+      const day = escapeHtml(s.day || "");
+      const startT = escapeHtml(s.startTime || "");
+      const endT = escapeHtml(s.endTime || "");
+      const schedLabel = day && startT && endT ? ` • ${day} ${startT}-${endT}` : "";
+      html += `<option value="${subj}" data-schedule-id="${schedId}" data-room="${room}" data-sem="${sem}" data-sec="${sec}" data-day="${day}" data-start="${startT}" data-end="${endT}">${subj} (Sem ${sem}-${sec} • Room ${room}${schedLabel})</option>`;
+    });
 
     selectEl.innerHTML = html;
-  } catch (err) {
+  }, (err) => {
     console.warn("Could not load faculty schedules:", err);
-    // Fallback in case of offline/network error
-    selectEl.innerHTML = `
-      <option value="">-- Select Ongoing Subject / Course --</option>
-      <option value="Artificial Intelligence (CS701)" data-room="Lab 302" data-sem="7" data-sec="A" data-time="09:00 AM">Artificial Intelligence (Sem 7-A • Lab 302)</option>
-      <option value="Machine Learning (CS601)" data-room="Room 204" data-sem="6" data-sec="A" data-time="10:30 AM">Machine Learning (Sem 6-A • Room 204)</option>
-      <option value="Computer Networks (CS502)" data-room="Room 105" data-sem="5" data-sec="B" data-time="11:45 AM">Computer Networks (Sem 5-B • Room 105)</option>
-    `;
-  }
+    selectEl.innerHTML = `<option value="">-- Error loading schedules --</option>`;
+  });
 }
 
 // Generate unbiased cryptographic 6-digit PIN
@@ -103,24 +112,60 @@ function generateSecurePin(digits = 6) {
   return (min + (val % range)).toString();
 }
 
-// Start Live 15-Minute Attendance Window
+// Start Live Attendance Window (Allowed ONLY on scheduled Day of Week & Start-End Time)
 export async function startLiveClassSession() {
   const selectEl = document.getElementById("facultySubjectSelect");
   if (!selectEl || !selectEl.value) {
-    showToast("Please select a subject to start attendance session.", "warning");
+    showToast("Please select a scheduled subject to start an attendance session.", "warning");
     return;
   }
 
   const selectedOpt = selectEl.options[selectEl.selectedIndex];
-  const subject = selectEl.value;
-  const room = (selectedOpt.getAttribute("data-room") || "101").trim();
-  const semester = (selectedOpt.getAttribute("data-sem") || "1").trim();
-  const section = (selectedOpt.getAttribute("data-sec") || "A").trim().toUpperCase();
+  const scheduleId = (selectedOpt.getAttribute("data-schedule-id") || "").trim();
+  if (!scheduleId) {
+    showToast("No valid Admin timetable found for this subject.", "error");
+    playSoundFeedback("error");
+    return;
+  }
+
+  let schedData = null;
+  try {
+    const schedSnap = await getDoc(doc(db, "class_schedules", scheduleId));
+    if (!schedSnap.exists()) {
+      showToast("This timetable entry was removed by Admin.", "error");
+      playSoundFeedback("error");
+      return;
+    }
+    schedData = schedSnap.data();
+    if (!isScheduleAssignedToCurrentFaculty(schedData)) {
+      showToast("This timetable is assigned to a different faculty member.", "error");
+      playSoundFeedback("error");
+      return;
+    }
+  } catch (err) {
+    showToast("Could not verify timetable schedule: " + err.message, "error");
+    return;
+  }
+
+  const subject = schedData.subject || selectEl.value;
+  const room = String(schedData.room || "101").trim();
+  const semester = String(schedData.semester || "1").trim();
+  const section = String(schedData.section || "A").trim().toUpperCase();
+  const scheduleDay = String(schedData.day || "").trim();
+  const scheduleStartTime = String(schedData.startTime || "").trim();
+  const scheduleEndTime = String(schedData.endTime || "").trim();
+
+  const windowCheck = isWithinScheduledWindow(scheduleDay, scheduleStartTime, scheduleEndTime);
+  if (!windowCheck.allowed) {
+    playSoundFeedback("error");
+    showToast(`Session blocked: ${subject} — ${windowCheck.reason}`, "error");
+    return;
+  }
 
   // Generate random 6-digit PIN (stored separately in session_pins so students cannot read it)
   const sessionPin = generateSecurePin(6);
   const startTime = Date.now();
-  const expiryTime = startTime + 15 * 60 * 1000; // 15 mins
+  const expiryTime = Math.min(startTime + 15 * 60 * 1000, windowCheck.windowEndMillis);
 
   try {
     const sessionDocRef = await addDoc(collection(db, "live_sessions"), {
@@ -128,6 +173,11 @@ export async function startLiveClassSession() {
       room: room,
       semester: semester,
       section: section,
+      scheduleId: scheduleId,
+      scheduleDay: scheduleDay,
+      scheduleStartTime: scheduleStartTime,
+      scheduleEndTime: scheduleEndTime,
+      scheduledEndMillis: windowCheck.windowEndMillis,
       facultyUid: currentUser.uid,
       facultyEmail: currentUser.email,
       facultyName: facultyProfile?.name || currentUser.email.split("@")[0],

@@ -17,17 +17,18 @@ import {
   getDoc
 } from "./firebase-config.js";
 import { currentUser, showToast, studentProfile, playSoundFeedback, enrollStudentFace, fetchStudentProfile } from "./auth.js";
-import { escapeHtml, safeImageUrl } from "./utils.js";
+import { escapeHtml, safeImageUrl, isWithinScheduledWindow } from "./utils.js";
 
 // Classroom Geofencing Configuration (Persisted & Synchronized via Firestore)
 export let CLASSROOM_CONFIG = {
   lat: 12.734404,
   lng: 77.293375,
   radiusMeters: 120,
+  maxAccuracyMeters: 150,
   name: "Classroom 101 - Main Academic Block"
 };
 
-const MAX_GPS_ACCURACY_METERS = 150;
+const DEFAULT_MAX_GPS_ACCURACY_METERS = 150;
 const LATE_AFTER_MINUTES = 5;
 
 // Load saved config directly from Firestore so Admin calibration applies to everyone
@@ -40,6 +41,7 @@ export async function loadClassroomConfig() {
       if (typeof data.lat === "number") CLASSROOM_CONFIG.lat = data.lat;
       if (typeof data.lng === "number") CLASSROOM_CONFIG.lng = data.lng;
       if (typeof data.radiusMeters === "number") CLASSROOM_CONFIG.radiusMeters = data.radiusMeters;
+      if (typeof data.maxAccuracyMeters === "number") CLASSROOM_CONFIG.maxAccuracyMeters = data.maxAccuracyMeters;
       if (typeof data.name === "string" && data.name) CLASSROOM_CONFIG.name = data.name;
     }
   } catch (e) {
@@ -54,6 +56,9 @@ export async function updateClassroomConfig(newConfig) {
     lat: typeof newConfig.lat === "number" ? newConfig.lat : CLASSROOM_CONFIG.lat,
     lng: typeof newConfig.lng === "number" ? newConfig.lng : CLASSROOM_CONFIG.lng,
     radiusMeters: typeof newConfig.radiusMeters === "number" ? newConfig.radiusMeters : CLASSROOM_CONFIG.radiusMeters,
+    maxAccuracyMeters: typeof newConfig.maxAccuracyMeters === "number"
+      ? newConfig.maxAccuracyMeters
+      : (CLASSROOM_CONFIG.maxAccuracyMeters || DEFAULT_MAX_GPS_ACCURACY_METERS),
     name: newConfig.name || CLASSROOM_CONFIG.name
   };
   try {
@@ -79,6 +84,7 @@ export function listenToClassroomConfig() {
         if (typeof data.lat === "number") CLASSROOM_CONFIG.lat = data.lat;
         if (typeof data.lng === "number") CLASSROOM_CONFIG.lng = data.lng;
         if (typeof data.radiusMeters === "number") CLASSROOM_CONFIG.radiusMeters = data.radiusMeters;
+        if (typeof data.maxAccuracyMeters === "number") CLASSROOM_CONFIG.maxAccuracyMeters = data.maxAccuracyMeters;
         if (typeof data.name === "string" && data.name) CLASSROOM_CONFIG.name = data.name;
       }
     }, (err) => {
@@ -95,6 +101,7 @@ let currentStudentPosition = null;
 let lastGpsError = null;
 let historyUnsubscribe = null;
 let sessionsUnsubscribe = null;
+let studentProfileUnsubscribe = null;
 let studentLocationMap = null;
 let latestFaceMatchScore = 0;
 let latestFaceMatchSuccess = false;
@@ -103,6 +110,8 @@ let enrollCapturedPhoto = null;
 let livenessVerified = false;
 let singleFaceVisible = false;
 let livenessDetectionLoop = null;
+let livenessLoopToken = 0;
+let studentMapRenderTimer = null;
 let studentAttendanceDocs = [];
 let studentHeldSessions = [];
 let activeMatchingSessions = [];
@@ -135,12 +144,44 @@ export async function initStudentDashboard() {
   const emailEl = document.getElementById("studentHeroEmail");
   const nameEl = document.getElementById("studentHeroName");
   const deptEl = document.getElementById("studentHeroDept");
-  const avatarContainer = document.getElementById("studentHeroAvatarContainer");
-  const faceStatusEl = document.getElementById("studentFaceEnrollStatus");
 
   if (emailEl) emailEl.textContent = currentUser.email;
   if (nameEl) nameEl.textContent = studentProfile?.studentName || currentUser.email.split("@")[0].toUpperCase();
   if (deptEl) deptEl.textContent = studentProfile ? `${studentProfile.department} • Sem ${studentProfile.semester || "1"} (${studentProfile.section || "A"}) • USN: ${studentProfile.usn || studentProfile.id}` : "Enrolled Student";
+
+  renderStudentFaceStatusUI();
+
+  // Keep student Face ID lock/photo status synced live with Admin changes
+  const stuDocId = studentProfile?.id || studentProfile?.usn;
+  if (stuDocId) {
+    if (studentProfileUnsubscribe) studentProfileUnsubscribe();
+    studentProfileUnsubscribe = onSnapshot(doc(db, "students", stuDocId), (snap) => {
+      if (snap.exists() && studentProfile) {
+        Object.assign(studentProfile, { id: snap.id, ...snap.data() });
+        renderStudentFaceStatusUI();
+      }
+    }, () => {});
+  }
+
+  loadActiveStudentSessions();
+  listenToStudentHistory();
+
+  // Preload face models & cache registered 128D face descriptor in background so scanner is instant
+  if (studentProfile?.photoDataUrl) {
+    precomputeRegisteredFaceDescriptor(studentProfile.photoDataUrl);
+  } else {
+    ensureFaceApiLoaded();
+  }
+
+  // Load geofencing & prefetch student GPS coordinates
+  await loadClassroomConfig();
+  listenToClassroomConfig();
+  fetchStudentCurrentLocation();
+}
+
+function renderStudentFaceStatusUI() {
+  const avatarContainer = document.getElementById("studentHeroAvatarContainer");
+  const faceStatusEl = document.getElementById("studentFaceEnrollStatus");
 
   if (avatarContainer) {
     const safePhoto = safeImageUrl(studentProfile?.photoDataUrl);
@@ -151,40 +192,41 @@ export async function initStudentDashboard() {
     }
   }
 
-  const isEnrolledAndLocked = !!(studentProfile?.photoDataUrl && studentProfile?.faceIdLocked !== false);
+  const hasPhoto = !!studentProfile?.photoDataUrl;
+  const canEnrollSelf = studentProfile?.faceIdLocked === false;
   const enrollBtn = document.getElementById("btnEnrollFaceID");
 
   if (enrollBtn) {
-    if (isEnrolledAndLocked) {
+    if (canEnrollSelf) {
+      enrollBtn.innerHTML = `<i class="fas fa-camera"></i> Setup Face ID`;
+      enrollBtn.style.background = "rgba(255,255,255,0.15)";
+      enrollBtn.style.borderColor = "rgba(255,255,255,0.35)";
+      enrollBtn.style.color = "#FFFFFF";
+      enrollBtn.title = "Enroll your official biometric Face ID";
+    } else if (hasPhoto) {
       enrollBtn.innerHTML = `<i class="fas fa-lock"></i> Face ID Locked (Admin Only)`;
       enrollBtn.style.background = "rgba(16, 185, 129, 0.15)";
       enrollBtn.style.borderColor = "rgba(16, 185, 129, 0.4)";
       enrollBtn.style.color = "#34D399";
       enrollBtn.title = "Face ID is permanently locked to prevent unauthorized changes. Only an Administrator can reset it.";
     } else {
-      enrollBtn.innerHTML = `<i class="fas fa-camera"></i> Setup Face ID`;
-      enrollBtn.style.background = "rgba(255,255,255,0.15)";
-      enrollBtn.style.borderColor = "rgba(255,255,255,0.35)";
-      enrollBtn.style.color = "#FFFFFF";
-      enrollBtn.title = "Enroll your official biometric Face ID";
+      enrollBtn.innerHTML = `<i class="fas fa-lock"></i> Setup Face ID`;
+      enrollBtn.style.background = "rgba(245, 158, 11, 0.15)";
+      enrollBtn.style.borderColor = "rgba(245, 158, 11, 0.4)";
+      enrollBtn.style.color = "#FCD34D";
+      enrollBtn.title = "Face ID setup is locked until an Administrator enables access.";
     }
   }
 
   if (faceStatusEl) {
-    if (isEnrolledAndLocked) {
+    if (canEnrollSelf) {
+      faceStatusEl.innerHTML = `<div style="color: #F59E0B; font-weight: 700;"><i class="fas fa-camera"></i> Ready to Enroll</div><div style="font-size: 0.72rem; color: var(--text-dim); margin-top: 2px;">Setup Required Before Attendance</div>`;
+    } else if (hasPhoto) {
       faceStatusEl.innerHTML = `<div style="color: #34D399; font-weight: 700;"><i class="fas fa-shield-halved"></i> Face ID Locked</div><div style="font-size: 0.72rem; color: var(--text-dim); margin-top: 2px;">Official Biometric • Admin Changes Only</div>`;
     } else {
-      faceStatusEl.innerHTML = `<div style="color: #F59E0B; font-weight: 700;"><i class="fas fa-triangle-exclamation"></i> Not Enrolled</div><div style="font-size: 0.72rem; color: var(--text-dim); margin-top: 2px;">Setup Required Before Attendance</div>`;
+      faceStatusEl.innerHTML = `<div style="color: #F59E0B; font-weight: 700;"><i class="fas fa-lock"></i> Not Enrolled</div><div style="font-size: 0.72rem; color: var(--text-dim); margin-top: 2px;">Requires Admin Permission</div>`;
     }
   }
-
-  loadActiveStudentSessions();
-  listenToStudentHistory();
-
-  // Load geofencing & prefetch student GPS coordinates
-  await loadClassroomConfig();
-  listenToClassroomConfig();
-  fetchStudentCurrentLocation();
 }
 
 // Load Active, Unexpired Faculty Sessions matching Student's Semester & Section
@@ -204,7 +246,11 @@ export async function loadActiveStudentSessions() {
         const notExpired = typeof s.expiresAt === "number" && s.expiresAt > now;
         const sessSem = String(s.semester || "").trim().toUpperCase();
         const sessSec = String(s.section || "").trim().toUpperCase();
-        return notExpired && sessSem === studentSem && sessSec === studentSec;
+        if (!notExpired || sessSem !== studentSem || sessSec !== studentSec) return false;
+        if (s.scheduleDay || s.scheduleStartTime || s.scheduleEndTime) {
+          return isWithinScheduledWindow(s.scheduleDay, s.scheduleStartTime, s.scheduleEndTime).allowed;
+        }
+        return true;
       })
       .sort((a, b) => (b.startMillis || 0) - (a.startMillis || 0));
 
@@ -493,6 +539,9 @@ export function renderAttendanceHeatmap(records) {
 
 let faceApiInitialized = false;
 let faceApiLoadingPromise = null;
+let cachedRegisteredFaceUrl = null;
+let cachedRegisteredDescriptor = null;
+let precomputeDescriptorPromise = null;
 
 export async function ensureFaceApiLoaded() {
   if (faceApiInitialized) return true;
@@ -522,6 +571,22 @@ export async function ensureFaceApiLoaded() {
   return faceApiLoadingPromise;
 }
 
+function precomputeRegisteredFaceDescriptor(photoDataUrl) {
+  if (!photoDataUrl) return Promise.resolve(null);
+  if (cachedRegisteredFaceUrl === photoDataUrl && cachedRegisteredDescriptor) {
+    return Promise.resolve({ descriptor: cachedRegisteredDescriptor, faceCount: 1, error: null });
+  }
+  cachedRegisteredFaceUrl = photoDataUrl;
+  cachedRegisteredDescriptor = null;
+  precomputeDescriptorPromise = getDeepFaceDescriptor(photoDataUrl).then((res) => {
+    if (!res.error && res.descriptor && cachedRegisteredFaceUrl === photoDataUrl) {
+      cachedRegisteredDescriptor = res.descriptor;
+    }
+    return res;
+  });
+  return precomputeDescriptorPromise;
+}
+
 if (typeof window !== "undefined") {
   setTimeout(ensureFaceApiLoaded, 400);
 }
@@ -538,10 +603,17 @@ export async function getDeepFaceDescriptor(imageSrc) {
     img.crossOrigin = "Anonymous";
     img.onload = async () => {
       try {
-        const detections = await faceapi
-          .detectAllFaces(img, new faceapi.TinyFaceDetectorOptions({ inputSize: 320, scoreThreshold: 0.35 }))
+        let detections = await faceapi
+          .detectAllFaces(img, new faceapi.TinyFaceDetectorOptions({ inputSize: 256, scoreThreshold: 0.22 }))
           .withFaceLandmarks()
-          .withFaceDescriptor();
+          .withFaceDescriptors();
+
+        if (!detections || detections.length === 0) {
+          detections = await faceapi
+            .detectAllFaces(img, new faceapi.TinyFaceDetectorOptions({ inputSize: 320, scoreThreshold: 0.14 }))
+            .withFaceLandmarks()
+            .withFaceDescriptors();
+        }
 
         if (!detections || detections.length === 0) {
           resolve({ descriptor: null, faceCount: 0, error: "NO_FACE_DETECTED" });
@@ -561,7 +633,7 @@ export async function getDeepFaceDescriptor(imageSrc) {
   });
 }
 
-// Compare Biometrics Strictly Using face-api.js Neural Models (No Fallback)
+// Compare Biometrics Strictly Using face-api.js Neural Models (Uses cached registered descriptor for speed)
 export async function compareFaceBiometrics(liveDataUrl, registeredDataUrl) {
   if (!registeredDataUrl) {
     return { match: false, confidence: 0, error: "NO_REGISTERED_FACE" };
@@ -573,9 +645,15 @@ export async function compareFaceBiometrics(liveDataUrl, registeredDataUrl) {
   }
 
   try {
+    const regPromise = (cachedRegisteredFaceUrl === registeredDataUrl && cachedRegisteredDescriptor)
+      ? Promise.resolve({ descriptor: cachedRegisteredDescriptor, faceCount: 1, error: null })
+      : (cachedRegisteredFaceUrl === registeredDataUrl && precomputeDescriptorPromise)
+        ? precomputeDescriptorPromise
+        : precomputeRegisteredFaceDescriptor(registeredDataUrl);
+
     const [res1, res2] = await Promise.all([
       getDeepFaceDescriptor(liveDataUrl),
-      getDeepFaceDescriptor(registeredDataUrl)
+      regPromise
     ]);
 
     if (res1.error) {
@@ -627,8 +705,12 @@ export async function openScannerModal() {
 
   if (!studentProfile?.photoDataUrl) {
     playSoundFeedback("error");
-    showToast("No Registered Face ID found! You must enroll your official Face ID before marking attendance.", "warning");
-    openEnrollFaceModal();
+    if (studentProfile?.faceIdLocked === false) {
+      showToast("No Registered Face ID found! Complete your Face ID setup before marking attendance.", "warning");
+      openEnrollFaceModal();
+    } else {
+      showToast("No Face ID registered yet. Ask your Administrator to upload your photo or enable Face ID setup.", "error");
+    }
     return;
   }
 
@@ -674,14 +756,22 @@ export async function openScannerModal() {
     livenessStatusPill.className = "liveness-pill pending";
   }
 
+  // Start precomputing registered face descriptor right away while camera initializes
+  precomputeRegisteredFaceDescriptor(studentProfile.photoDataUrl);
+
+  // Request camera immediately within click gesture alongside loading session config
+  const camPromise = (navigator.mediaDevices && navigator.mediaDevices.getUserMedia)
+    ? navigator.mediaDevices.getUserMedia({
+        video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: "user" },
+        audio: false
+      })
+    : Promise.reject(new Error("Camera API unavailable"));
+
   await Promise.all([loadClassroomConfig(), loadActiveStudentSessions()]);
   fetchStudentCurrentLocation();
 
   try {
-    cameraStream = await navigator.mediaDevices.getUserMedia({
-      video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: "user" },
-      audio: false
-    });
+    cameraStream = await camPromise;
     if (video) {
       video.srcObject = cameraStream;
       await video.play();
@@ -695,7 +785,11 @@ export async function openScannerModal() {
 
 // Active Real-Time Blink (Open -> Closed -> Open) & Single-Face Detection Loop
 async function startLivenessDetectionLoop(video) {
-  if (livenessDetectionLoop) clearInterval(livenessDetectionLoop);
+  if (livenessDetectionLoop) {
+    clearTimeout(livenessDetectionLoop);
+    livenessDetectionLoop = null;
+  }
+  const myToken = ++livenessLoopToken;
 
   const statusPill = document.getElementById("livenessStatusPill");
   const multiFaceWarn = document.getElementById("multiFaceAlertBox");
@@ -703,6 +797,8 @@ async function startLivenessDetectionLoop(video) {
   const submitBtn = document.getElementById("confirmAttendanceBtn");
 
   const modelsReady = await ensureFaceApiLoaded();
+  if (myToken !== livenessLoopToken || !cameraStream) return;
+
   if (!modelsReady || typeof faceapi === "undefined") {
     livenessVerified = false;
     singleFaceVisible = false;
@@ -723,16 +819,42 @@ async function startLivenessDetectionLoop(video) {
 
   let blinkState = "WAIT_OPEN"; // WAIT_OPEN -> WAIT_CLOSED -> WAIT_REOPEN -> VERIFIED
   let baselineEAR = 0;
-  let isDetectingFrame = false;
+  const frameCanvas = document.createElement("canvas");
+  const frameCtx = frameCanvas.getContext("2d", { willReadFrequently: true });
+  const tinyOptions = new faceapi.TinyFaceDetectorOptions({ inputSize: 224, scoreThreshold: 0.20 });
 
-  livenessDetectionLoop = setInterval(async () => {
-    if (!cameraStream || video.paused || video.ended || isDetectingFrame) return;
-    isDetectingFrame = true;
+  const scheduleNextFrame = () => {
+    if (myToken === livenessLoopToken && cameraStream) {
+      livenessDetectionLoop = setTimeout(processFrame, 35);
+    }
+  };
+
+  const processFrame = async () => {
+    if (myToken !== livenessLoopToken || !cameraStream) return;
+
+    if (video.paused || video.ended || video.readyState < 2 || !video.videoWidth) {
+      scheduleNextFrame();
+      return;
+    }
 
     try {
+      // Draw compact frame (320px wide) for fast real-time detection
+      const targetW = Math.min(320, video.videoWidth || 320);
+      const scale = targetW / (video.videoWidth || 320);
+      const targetH = Math.max(1, Math.round((video.videoHeight || 240) * scale));
+      if (frameCanvas.width !== targetW || frameCanvas.height !== targetH) {
+        frameCanvas.width = targetW;
+        frameCanvas.height = targetH;
+      }
+      frameCtx.drawImage(video, 0, 0, targetW, targetH);
+
       const detections = await faceapi
-        .detectAllFaces(video, new faceapi.TinyFaceDetectorOptions({ inputSize: 320, scoreThreshold: 0.35 }))
+        .detectAllFaces(frameCanvas, tinyOptions)
         .withFaceLandmarks();
+
+      if (myToken !== livenessLoopToken || !cameraStream || video.style.display === "none") {
+        return;
+      }
 
       if (detections.length > 1) {
         singleFaceVisible = false;
@@ -743,6 +865,7 @@ async function startLivenessDetectionLoop(video) {
           statusPill.innerHTML = `<i class="fas fa-triangle-exclamation"></i> Multiple Faces Detected! Only 1 face permitted`;
           statusPill.className = "liveness-pill error";
         }
+        scheduleNextFrame();
         return;
       }
 
@@ -758,6 +881,7 @@ async function startLivenessDetectionLoop(video) {
           statusPill.innerHTML = `<i class="fas fa-triangle-exclamation"></i> Blink verified, waiting for 1 face in frame`;
           statusPill.className = "liveness-pill pending";
         }
+        scheduleNextFrame();
         return;
       }
 
@@ -769,8 +893,8 @@ async function startLivenessDetectionLoop(video) {
       const avgEAR = (leftEAR + rightEAR) / 2;
 
       if (blinkState === "WAIT_OPEN") {
-        if (avgEAR >= 0.23) {
-          baselineEAR = Math.max(baselineEAR, avgEAR);
+        if (avgEAR >= 0.17) {
+          baselineEAR = avgEAR;
           blinkState = "WAIT_CLOSED";
           if (statusPill) {
             statusPill.innerHTML = `<i class="fas fa-eye"></i> Eyes open detected — please blink once now`;
@@ -778,10 +902,10 @@ async function startLivenessDetectionLoop(video) {
           }
         }
       } else if (blinkState === "WAIT_CLOSED") {
-        if (avgEAR >= 0.23) {
-          baselineEAR = Math.max(baselineEAR, avgEAR);
+        if (avgEAR >= baselineEAR * 0.92) {
+          baselineEAR = baselineEAR * 0.75 + avgEAR * 0.25;
         }
-        const closedThreshold = Math.min(0.22, Math.max(0.18, baselineEAR * 0.78));
+        const closedThreshold = baselineEAR * 0.84;
         if (avgEAR < closedThreshold) {
           blinkState = "WAIT_REOPEN";
           if (statusPill) {
@@ -790,7 +914,7 @@ async function startLivenessDetectionLoop(video) {
           }
         }
       } else if (blinkState === "WAIT_REOPEN") {
-        const reopenThreshold = Math.max(0.23, baselineEAR * 0.86);
+        const reopenThreshold = baselineEAR * 0.88;
         if (avgEAR >= reopenThreshold) {
           blinkState = "VERIFIED";
           livenessVerified = true;
@@ -807,20 +931,24 @@ async function startLivenessDetectionLoop(video) {
         if (snapBtn) snapBtn.disabled = true;
       }
     } catch (e) {
+      console.warn("Liveness frame detection error:", e);
       singleFaceVisible = false;
       if (snapBtn) snapBtn.disabled = true;
-    } finally {
-      isDetectingFrame = false;
     }
-  }, 180);
+
+    scheduleNextFrame();
+  };
+
+  livenessDetectionLoop = setTimeout(processFrame, 20);
 }
 
 export function closeScannerModal() {
   const modal = document.getElementById("scannerModal");
   if (modal) modal.classList.remove("active");
 
+  livenessLoopToken++;
   if (livenessDetectionLoop) {
-    clearInterval(livenessDetectionLoop);
+    clearTimeout(livenessDetectionLoop);
     livenessDetectionLoop = null;
   }
 
@@ -863,6 +991,12 @@ export async function captureSnapshot() {
   const ctx = canvas.getContext("2d");
   ctx.drawImage(video, startX, startY, cropSize, cropSize, 0, 0, 400, 400);
 
+  livenessLoopToken++;
+  if (livenessDetectionLoop) {
+    clearTimeout(livenessDetectionLoop);
+    livenessDetectionLoop = null;
+  }
+
   capturedPhotoData = canvas.toDataURL("image/jpeg", 0.90);
 
   if (previewImg) {
@@ -888,6 +1022,19 @@ export async function captureSnapshot() {
     showToast("No registered Face ID on record. Please enroll your face first.", "error");
     if (retryBtn) retryBtn.style.display = "inline-flex";
     return;
+  }
+
+  if (compareBox) {
+    compareBox.style.display = "block";
+    if (registeredFaceImg) registeredFaceImg.src = registeredFace;
+    if (liveCapturedFaceImg) liveCapturedFaceImg.src = capturedPhotoData;
+    if (matchBar) {
+      matchBar.style.width = "100%";
+      matchBar.classList.remove("mismatch");
+    }
+    if (matchText) {
+      matchText.innerHTML = `<span style="color: #60A5FA; font-weight: 600;"><i class="fas fa-spinner fa-spin"></i> Verifying 128D face match...</span>`;
+    }
   }
 
   const result = await compareFaceBiometrics(capturedPhotoData, registeredFace);
@@ -1003,30 +1150,45 @@ export function fetchStudentCurrentLocation(callback) {
     return;
   }
 
+  const onSuccess = (pos) => {
+    currentStudentPosition = {
+      latitude: pos.coords.latitude,
+      longitude: pos.coords.longitude,
+      accuracy: pos.coords.accuracy
+    };
+    lastGpsError = null;
+    if (callback) callback(currentStudentPosition, null);
+  };
+
+  const onFailure = (err) => {
+    currentStudentPosition = null;
+    if (err.code === 1) {
+      lastGpsError = "Location permission denied. Enable GPS access to mark attendance.";
+    } else if (err.code === 2) {
+      lastGpsError = "GPS location unavailable. Turn on device location services.";
+    } else if (err.code === 3) {
+      lastGpsError = "GPS request timed out. Please move near a window and try again.";
+    } else {
+      lastGpsError = "Unable to obtain GPS location: " + err.message;
+    }
+    if (callback) callback(null, lastGpsError);
+  };
+
   navigator.geolocation.getCurrentPosition(
-    (pos) => {
-      currentStudentPosition = {
-        latitude: pos.coords.latitude,
-        longitude: pos.coords.longitude,
-        accuracy: pos.coords.accuracy
-      };
-      lastGpsError = null;
-      if (callback) callback(currentStudentPosition, null);
-    },
+    onSuccess,
     (err) => {
-      currentStudentPosition = null;
-      if (err.code === 1) {
-        lastGpsError = "Location permission denied. Enable GPS access to mark attendance.";
-      } else if (err.code === 2) {
-        lastGpsError = "GPS location unavailable. Turn on device location services.";
-      } else if (err.code === 3) {
-        lastGpsError = "GPS request timed out. Please move near a window and try again.";
+      // If high-accuracy GPS times out or is unavailable indoors/on laptops, retry once with standard browser positioning
+      if (err.code === 2 || err.code === 3) {
+        navigator.geolocation.getCurrentPosition(
+          onSuccess,
+          onFailure,
+          { enableHighAccuracy: false, timeout: 6000, maximumAge: 0 }
+        );
       } else {
-        lastGpsError = "Unable to obtain GPS location: " + err.message;
+        onFailure(err);
       }
-      if (callback) callback(null, lastGpsError);
     },
-    { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 }
+    { enableHighAccuracy: true, timeout: 6000, maximumAge: 0 }
   );
 }
 
@@ -1107,16 +1269,20 @@ export async function submitAttendance() {
       return;
     }
 
-    // 2. Prevent duplicates using deterministic sessionId_uid document ID
-    const attendanceDocId = `${selectedSessionId}_${currentUser.uid}`;
-    const existingSnap = await getDoc(doc(db, "attendance", attendanceDocId));
-    if (existingSnap.exists()) {
-      showToast(`You have already marked attendance for [${sessionData.subject}] in this session.`, "warning");
-      playSoundFeedback("error");
-      return;
+    if (sessionData.scheduleDay || sessionData.scheduleStartTime || sessionData.scheduleEndTime) {
+      const schedCheck = isWithinScheduledWindow(
+        sessionData.scheduleDay,
+        sessionData.scheduleStartTime,
+        sessionData.scheduleEndTime
+      );
+      if (!schedCheck.allowed) {
+        showToast(`Attendance closed outside class timetable: ${schedCheck.reason}`, "error");
+        playSoundFeedback("error");
+        return;
+      }
     }
 
-    // 3. Load latest classroom coordinates from Firestore and require live accurate GPS inside radius
+    // 2. Load latest classroom coordinates from Firestore and require live accurate GPS inside radius
     await loadClassroomConfig();
     const { pos, errMsg } = await getFreshGpsPosition();
     if (!pos) {
@@ -1125,9 +1291,10 @@ export async function submitAttendance() {
       return;
     }
 
-    if (!Number.isFinite(pos.accuracy) || pos.accuracy > MAX_GPS_ACCURACY_METERS) {
+    const maxAllowedAccuracy = CLASSROOM_CONFIG.maxAccuracyMeters || DEFAULT_MAX_GPS_ACCURACY_METERS;
+    if (!Number.isFinite(pos.accuracy) || pos.accuracy > maxAllowedAccuracy) {
       playSoundFeedback("error");
-      showToast(`GPS accuracy is too low (±${Math.round(pos.accuracy || 0)}m). Required accuracy is ≤ ${MAX_GPS_ACCURACY_METERS}m.`, "error");
+      showToast(`GPS accuracy is too low (±${Math.round(pos.accuracy || 0)}m). Required accuracy is ≤ ${maxAllowedAccuracy}m.`, "error");
       return;
     }
 
@@ -1142,6 +1309,25 @@ export async function submitAttendance() {
       playSoundFeedback("error");
       showToast(`Out of classroom radius (${Math.round(distance)}m away from ${CLASSROOM_CONFIG.name}; allowed ${CLASSROOM_CONFIG.radiusMeters}m). Attendance blocked.`, "error");
       return;
+    }
+
+    // 3. Prevent duplicates using deterministic sessionId_uid document ID
+    const attendanceDocId = `${selectedSessionId}_${currentUser.uid}`;
+    if (studentAttendanceDocs.some(r => r.id === attendanceDocId || r.sessionId === selectedSessionId)) {
+      showToast(`You have already marked attendance for [${sessionData.subject}] in this session.`, "warning");
+      playSoundFeedback("error");
+      return;
+    }
+    try {
+      const existingSnap = await getDoc(doc(db, "attendance", attendanceDocId));
+      if (existingSnap.exists()) {
+        showToast(`You have already marked attendance for [${sessionData.subject}] in this session.`, "warning");
+        playSoundFeedback("error");
+        return;
+      }
+    } catch (dupErr) {
+      // If read fails unexpectedly, let setDoc enforce unique create in Firestore rules
+      console.warn("Duplicate pre-check notice:", dupErr?.code || dupErr?.message);
     }
 
     // 4. Mark Present vs Late based on minutes elapsed since session started
@@ -1246,10 +1432,20 @@ export function closeStudentIdCardModal() {
 // ============================================================
 
 export async function openEnrollFaceModal() {
-  // Security Check: If Face ID is already registered and locked, prevent student from changing it!
-  if (studentProfile?.photoDataUrl && studentProfile?.faceIdLocked !== false) {
+  // Only fetch from Firestore if local state currently appears locked (keeps user gesture synchronous when already unlocked!)
+  if (studentProfile?.faceIdLocked !== false && currentUser) {
+    await fetchStudentProfile(currentUser.email, currentUser.uid);
+    renderStudentFaceStatusUI();
+  }
+
+  // Security Check: Require explicit Admin permission (faceIdLocked === false)
+  if (studentProfile?.faceIdLocked !== false) {
     playSoundFeedback("error");
-    showToast("Face ID is locked! You cannot change your Face ID once registered. Only an Administrator can reset or modify your biometric photo.", "error");
+    if (studentProfile?.photoDataUrl) {
+      showToast("Face ID is locked! Only an Administrator can unlock or reset your Face ID.", "error");
+    } else {
+      showToast("Face ID setup is locked. Ask your Administrator to allow Face ID setup for your profile.", "error");
+    }
     return;
   }
 
@@ -1264,12 +1460,14 @@ export async function openEnrollFaceModal() {
   const startBtn = document.getElementById("startEnrollCamBtn");
   const snapBtn = document.getElementById("snapEnrollBtn");
   const saveBtn = document.getElementById("saveEnrollFaceBtn");
+  const helpBox = document.getElementById("enrollCamHelpBox");
 
   if (preview) preview.style.display = "none";
   if (video) video.style.display = "block";
   if (startBtn) startBtn.style.display = "inline-flex";
   if (snapBtn) snapBtn.style.display = "none";
   if (saveBtn) saveBtn.style.display = "none";
+  if (helpBox) helpBox.style.display = "none";
 
   await startEnrollCamera();
 }
@@ -1286,23 +1484,120 @@ export function closeEnrollFaceModal() {
 
 export async function startEnrollCamera() {
   const video = document.getElementById("enrollVideo");
+  const preview = document.getElementById("enrollPreview");
   const startBtn = document.getElementById("startEnrollCamBtn");
   const snapBtn = document.getElementById("snapEnrollBtn");
+  const saveBtn = document.getElementById("saveEnrollFaceBtn");
+  const helpBox = document.getElementById("enrollCamHelpBox");
+
+  if (helpBox) helpBox.style.display = "none";
+
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    const msg = "Camera API is unavailable here. Open http://localhost:8080 in Chrome/Edge, or use Upload Photo below.";
+    if (helpBox) {
+      helpBox.textContent = msg;
+      helpBox.style.display = "block";
+    }
+    showToast(msg, "error");
+    return;
+  }
+
+  if (enrollCamStream) {
+    enrollCamStream.getTracks().forEach(t => t.stop());
+    enrollCamStream = null;
+  }
+  if (cameraStream) {
+    cameraStream.getTracks().forEach(t => t.stop());
+    cameraStream = null;
+  }
+
+  if (preview) preview.style.display = "none";
+  if (saveBtn) saveBtn.style.display = "none";
 
   try {
-    enrollCamStream = await navigator.mediaDevices.getUserMedia({
-      video: { width: 400, height: 400, facingMode: "user" }
-    });
+    try {
+      enrollCamStream = await navigator.mediaDevices.getUserMedia({
+        video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: "user" },
+        audio: false
+      });
+    } catch (constraintErr) {
+      if (constraintErr?.name === "OverconstrainedError" || constraintErr?.name === "NotFoundError") {
+        enrollCamStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+      } else {
+        throw constraintErr;
+      }
+    }
+
     if (video) {
       video.srcObject = enrollCamStream;
       video.style.display = "block";
-      video.play();
+      await video.play();
     }
     if (startBtn) startBtn.style.display = "none";
     if (snapBtn) snapBtn.style.display = "inline-flex";
   } catch (e) {
-    showToast("Camera error: " + e.message, "error");
+    let msg = "Camera error: " + e.message;
+    if (e?.name === "NotAllowedError" || e?.name === "PermissionDeniedError") {
+      msg = "Browser/Windows camera access is blocked. Allow Camera in the Chrome/Edge address bar & Windows Privacy Settings (or click Upload Photo below).";
+    } else if (e?.name === "NotReadableError") {
+      msg = "Camera is busy in another app or tab. Close it and click Start Camera, or use Upload Photo.";
+    }
+    if (helpBox) {
+      helpBox.textContent = msg;
+      helpBox.style.display = "block";
+    }
+    showToast(msg, "error");
   }
+}
+
+export function handleEnrollPhotoUpload(file) {
+  if (!file || !file.type.startsWith("image/")) {
+    showToast("Please select a valid image file (JPG or PNG).", "error");
+    return;
+  }
+
+  const reader = new FileReader();
+  reader.onload = (ev) => {
+    const img = new Image();
+    img.onload = () => {
+      const canvas = document.createElement("canvas");
+      canvas.width = 400;
+      canvas.height = 400;
+      const ctx = canvas.getContext("2d");
+      const minSide = Math.min(img.width, img.height);
+      const sx = (img.width - minSide) / 2;
+      const sy = (img.height - minSide) / 2;
+      ctx.drawImage(img, sx, sy, minSide, minSide, 0, 0, 400, 400);
+
+      enrollCapturedPhoto = canvas.toDataURL("image/jpeg", 0.90);
+
+      const video = document.getElementById("enrollVideo");
+      const preview = document.getElementById("enrollPreview");
+      const startBtn = document.getElementById("startEnrollCamBtn");
+      const snapBtn = document.getElementById("snapEnrollBtn");
+      const saveBtn = document.getElementById("saveEnrollFaceBtn");
+      const helpBox = document.getElementById("enrollCamHelpBox");
+
+      if (enrollCamStream) {
+        enrollCamStream.getTracks().forEach(t => t.stop());
+        enrollCamStream = null;
+      }
+      if (preview) {
+        preview.src = enrollCapturedPhoto;
+        preview.style.display = "block";
+      }
+      if (video) video.style.display = "none";
+      if (snapBtn) snapBtn.style.display = "none";
+      if (startBtn) startBtn.style.display = "inline-flex";
+      if (saveBtn) saveBtn.style.display = "inline-flex";
+      if (helpBox) helpBox.style.display = "none";
+
+      playSoundFeedback("scan");
+      showToast("Photo loaded. Click 'Save Official Face ID' to save and lock it.", "info");
+    };
+    img.src = ev.target.result;
+  };
+  reader.readAsDataURL(file);
 }
 
 export function captureEnrollPhoto() {
@@ -1311,6 +1606,7 @@ export function captureEnrollPhoto() {
   const preview = document.getElementById("enrollPreview");
   const snapBtn = document.getElementById("snapEnrollBtn");
   const saveBtn = document.getElementById("saveEnrollFaceBtn");
+  const startBtn = document.getElementById("startEnrollCamBtn");
 
   if (!video || !canvas) return;
 
@@ -1327,12 +1623,18 @@ export function captureEnrollPhoto() {
 
   enrollCapturedPhoto = canvas.toDataURL("image/jpeg", 0.90);
 
+  if (enrollCamStream) {
+    enrollCamStream.getTracks().forEach(t => t.stop());
+    enrollCamStream = null;
+  }
+
   if (preview) {
     preview.src = enrollCapturedPhoto;
     preview.style.display = "block";
   }
   if (video) video.style.display = "none";
   if (snapBtn) snapBtn.style.display = "none";
+  if (startBtn) startBtn.style.display = "inline-flex";
   if (saveBtn) saveBtn.style.display = "inline-flex";
 
   playSoundFeedback("scan");
@@ -1362,22 +1664,41 @@ export async function openLocationModal() {
 
   modal.classList.add("active");
 
-  await loadClassroomConfig();
-  renderLocationModalData();
+  if (!currentStudentPosition) {
+    const latText = document.getElementById("currentLatText");
+    const lngText = document.getElementById("currentLngText");
+    const statusText = document.getElementById("geoStatusText");
+    if (latText) latText.textContent = "Locating...";
+    if (lngText) lngText.textContent = "Locating...";
+    if (statusText) {
+      statusText.innerHTML = `<div style="color: #60A5FA; font-weight: 600;"><i class="fas fa-spinner fa-spin"></i> Detecting your current location...</div>`;
+    }
+  }
 
-  // Actively fetch fresh GPS position and refresh view
+  await loadClassroomConfig();
+  if (currentStudentPosition) {
+    renderLocationModalData();
+  }
+
+  // Actively fetch fresh GPS position and refresh view centered on student location
   fetchStudentCurrentLocation(() => {
     renderLocationModalData();
   });
 }
 
 function renderStudentLeafletMap(lat, lng, isInside, hasFix) {
-  setTimeout(() => {
+  if (studentMapRenderTimer) {
+    clearTimeout(studentMapRenderTimer);
+    studentMapRenderTimer = null;
+  }
+
+  studentMapRenderTimer = setTimeout(() => {
     const mapContainer = document.getElementById("studentLeafletMap");
     if (!mapContainer || typeof L === "undefined") return;
 
     if (studentLocationMap) {
       studentLocationMap.remove();
+      studentLocationMap = null;
     }
 
     studentLocationMap = L.map("studentLeafletMap").setView([lat, lng], 16);
@@ -1386,29 +1707,80 @@ function renderStudentLeafletMap(lat, lng, isInside, hasFix) {
       attribution: "&copy; OpenStreetMap contributors"
     }).addTo(studentLocationMap);
 
-    if (hasFix) {
-      L.marker([lat, lng])
-        .addTo(studentLocationMap)
-        .bindPopup("<b>Your Current GPS Position</b>")
-        .openPopup();
+    const targetText = document.getElementById("targetCoordsText");
+    if (targetText) {
+      targetText.textContent = `${CLASSROOM_CONFIG.lat.toFixed(5)}, ${CLASSROOM_CONFIG.lng.toFixed(5)}`;
     }
 
-    L.circle([CLASSROOM_CONFIG.lat, CLASSROOM_CONFIG.lng], {
+    const classroomCircle = L.circle([CLASSROOM_CONFIG.lat, CLASSROOM_CONFIG.lng], {
       color: isInside ? "#10B981" : "#EF4444",
       fillColor: isInside ? "#34D399" : "#F87171",
-      fillOpacity: 0.25,
+      fillOpacity: 0.22,
       radius: CLASSROOM_CONFIG.radiusMeters
-    }).addTo(studentLocationMap).bindPopup(`<b>${escapeHtml(CLASSROOM_CONFIG.name)}</b><br/>Max Radius: ${escapeHtml(CLASSROOM_CONFIG.radiusMeters)}m`);
+    }).addTo(studentLocationMap).bindPopup(`<b>${escapeHtml(CLASSROOM_CONFIG.name)}</b><br/>Target Center • Radius: ${escapeHtml(CLASSROOM_CONFIG.radiusMeters)}m`);
+
+    const classroomDot = L.circleMarker([CLASSROOM_CONFIG.lat, CLASSROOM_CONFIG.lng], {
+      radius: 7,
+      color: "#D97706",
+      weight: 2,
+      fillColor: "#FBBF24",
+      fillOpacity: 1
+    }).addTo(studentLocationMap).bindPopup(`<b>Classroom Target: ${escapeHtml(CLASSROOM_CONFIG.name)}</b><br/>${CLASSROOM_CONFIG.lat.toFixed(5)}, ${CLASSROOM_CONFIG.lng.toFixed(5)}`);
+
+    if (hasFix) {
+      const acc = currentStudentPosition?.accuracy;
+      const accText = acc ? ` (±${Math.round(acc)}m)` : "";
+      if (Number.isFinite(acc) && acc > 0 && acc <= 5000) {
+        L.circle([lat, lng], {
+          radius: acc,
+          color: "#38BDF8",
+          weight: 1,
+          dashArray: "4 4",
+          fillColor: "#38BDF8",
+          fillOpacity: 0.08
+        }).addTo(studentLocationMap);
+      }
+
+      const studentDot = L.circleMarker([lat, lng], {
+        radius: 9,
+        color: "#FFFFFF",
+        weight: 3,
+        fillColor: "#2563EB",
+        fillOpacity: 1
+      }).addTo(studentLocationMap)
+        .bindPopup(`<b>Your Current Location</b>${escapeHtml(accText)}<br/>${lat.toFixed(5)}, ${lng.toFixed(5)}`)
+        .openPopup();
+
+      const distFromClass = getHaversineDistance(CLASSROOM_CONFIG.lat, CLASSROOM_CONFIG.lng, lat, lng);
+      if (distFromClass > 25) {
+        const bounds = L.latLngBounds([
+          [lat, lng],
+          [CLASSROOM_CONFIG.lat, CLASSROOM_CONFIG.lng]
+        ]);
+        studentLocationMap.fitBounds(bounds, { padding: [45, 45], maxZoom: 16 });
+      } else {
+        studentLocationMap.setView([lat, lng], 17);
+      }
+    } else {
+      classroomDot.openPopup();
+    }
+
+    studentLocationMap.invalidateSize();
   }, 150);
 }
 
 function renderLocationModalData() {
   const latText = document.getElementById("currentLatText");
   const lngText = document.getElementById("currentLngText");
+  const targetText = document.getElementById("targetCoordsText");
   const statusText = document.getElementById("geoStatusText");
   const radarBox = document.getElementById("classroomRadarBox");
   const radarTarget = document.getElementById("radarBlipTarget");
   const radarDistText = document.getElementById("radarDistanceMeters");
+
+  if (targetText) {
+    targetText.textContent = `${CLASSROOM_CONFIG.lat.toFixed(5)}, ${CLASSROOM_CONFIG.lng.toFixed(5)}`;
+  }
 
   if (!currentStudentPosition) {
     if (latText) latText.textContent = "Unavailable";
@@ -1437,8 +1809,9 @@ function renderLocationModalData() {
   if (latText) latText.textContent = lat.toFixed(6);
   if (lngText) lngText.textContent = lng.toFixed(6);
 
+  const maxAllowedAccuracy = CLASSROOM_CONFIG.maxAccuracyMeters || DEFAULT_MAX_GPS_ACCURACY_METERS;
   const dist = getHaversineDistance(CLASSROOM_CONFIG.lat, CLASSROOM_CONFIG.lng, lat, lng);
-  const accuracyOk = Number.isFinite(accuracy) && accuracy <= MAX_GPS_ACCURACY_METERS;
+  const accuracyOk = Number.isFinite(accuracy) && accuracy <= maxAllowedAccuracy;
   const isInside = accuracyOk && (dist <= CLASSROOM_CONFIG.radiusMeters);
 
   if (radarDistText) radarDistText.textContent = `${Math.round(dist)}m`;
@@ -1460,7 +1833,7 @@ function renderLocationModalData() {
           <i class="fas fa-triangle-exclamation"></i> GPS TOO INACCURATE (±${Math.round(accuracy || 0)}m)
         </div>
         <div style="font-size: 0.85rem; color: var(--text-muted); margin-top: 4px;">
-          Accuracy must be ≤ ${MAX_GPS_ACCURACY_METERS}m to mark attendance. Move near a window or enable precise GPS.
+          Accuracy must be ≤ ${escapeHtml(maxAllowedAccuracy)}m to mark attendance. Move near a window or ask Admin to adjust Max GPS Accuracy for desktop testing.
         </div>
       `;
     } else if (isInside) {
@@ -1469,7 +1842,7 @@ function renderLocationModalData() {
           <i class="fas fa-circle-check"></i> INSIDE CLASSROOM ZONE (${Math.round(dist)}m from center, ±${Math.round(accuracy)}m accuracy)
         </div>
         <div style="font-size: 0.85rem; color: var(--text-muted); margin-top: 4px;">
-          Classroom radar verified within ${escapeHtml(CLASSROOM_CONFIG.radiusMeters)}m.
+          Target: ${escapeHtml(CLASSROOM_CONFIG.name)} [${CLASSROOM_CONFIG.lat.toFixed(5)}, ${CLASSROOM_CONFIG.lng.toFixed(5)}]. Allowed radius: ${escapeHtml(CLASSROOM_CONFIG.radiusMeters)}m.
         </div>
       `;
     } else {

@@ -420,10 +420,6 @@
           style="background: rgba(255,255,255,0.15); border-color: rgba(255,255,255,0.35); color: #FFFFFF;">
           <i class="fas fa-camera"></i> Setup Face ID
         </button>
-        <button class="btn btn-outline" id="btnOpenChangePassword"
-          style="background: rgba(255,255,255,0.15); border-color: rgba(255,255,255,0.35); color: #FFFFFF;">
-          <i class="fas fa-key"></i> Change Password
-        </button>
         <button class="btn btn-outline" id="studentLogoutBtn"
           style="background: rgba(255,255,255,0.15); border-color: rgba(255,255,255,0.35); color: #FFFFFF;">
           <i class="fas fa-arrow-right-from-bracket"></i> Sign Out
@@ -787,6 +783,9 @@
           <button class="tab-btn admin-tab-btn" data-tab="adminClassSchedulesTab">
             <i class="fas fa-calendar-plus"></i> Timetables
           </button>
+          <button class="tab-btn admin-tab-btn" data-tab="adminLiveSessionsTab">
+            <i class="fas fa-clock-rotate-left"></i> Class Sessions
+          </button>
           <button class="tab-btn admin-tab-btn" data-tab="adminLiveLocationsTab">
             <i class="fas fa-map-location-dot"></i> Spatial Radar Map
           </button>
@@ -868,15 +867,43 @@
     <div class="admin-tab-content" id="adminStudentsDirectoryTab" style="display: none;">
       <div class="card">
         <div
-          style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1.5rem; flex-wrap: wrap; gap: 1rem;">
+          style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1rem; flex-wrap: wrap; gap: 1rem;">
           <div>
             <h3>Student Directory</h3>
-            <p style="color: var(--text-muted); font-size: 0.88rem;">Create new student profiles or manage registered
-              IDs</p>
+            <p style="color: var(--text-muted); font-size: 0.88rem;">Filter by semester, section, or search by student name &amp; USN</p>
           </div>
-          <button class="btn btn-primary" id="openAddStudentBtn">
-            <i class="fas fa-user-plus"></i> Add New Student
-          </button>
+          <div style="display: flex; align-items: center; gap: 0.75rem; flex-wrap: wrap; flex: 1; justify-content: flex-end;">
+            <div style="min-width: 155px;">
+              <select id="studentDirectorySemFilter" class="form-select" style="padding: 0.65rem 0.85rem; font-size: 0.88rem;">
+                <option value="">All Semesters</option>
+              </select>
+            </div>
+            <div style="min-width: 145px;">
+              <select id="studentDirectorySecFilter" class="form-select" style="padding: 0.65rem 0.85rem; font-size: 0.88rem;">
+                <option value="">All Sections</option>
+              </select>
+            </div>
+            <div style="flex: 1; min-width: 210px; max-width: 300px;">
+              <div class="form-input-group">
+                <i class="fas fa-search form-input-icon"></i>
+                <input type="text" id="studentDirectorySearchInput" class="form-input"
+                  placeholder="Search by student name or USN..." />
+              </div>
+            </div>
+            <button class="btn btn-primary" id="openAddStudentBtn">
+              <i class="fas fa-user-plus"></i> Add New Student
+            </button>
+          </div>
+        </div>
+
+        <!-- Semester Quick-Filter Pills & Match Counter -->
+        <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.75rem; margin-bottom: 1.25rem; padding-bottom: 0.9rem; border-bottom: 1px solid var(--border-glass);">
+          <div id="studentSemSummaryPills" style="display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center;">
+            <!-- Dynamically Populated -->
+          </div>
+          <span id="studentDirectoryCountLabel" style="font-size: 0.82rem; color: var(--text-muted); font-weight: 600;">
+            0 students
+          </span>
         </div>
 
         <div class="table-responsive">
@@ -907,11 +934,20 @@
           style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1.5rem; flex-wrap: wrap; gap: 1rem;">
           <div>
             <h3>Faculty Directory</h3>
-            <p style="color: var(--text-muted); font-size: 0.88rem;">Create and manage authorized faculty accounts</p>
+            <p style="color: var(--text-muted); font-size: 0.88rem;">Create, search, or manage authorized faculty accounts</p>
           </div>
-          <button class="btn btn-teal" id="openAddFacultyBtn">
-            <i class="fas fa-user-plus"></i> Add New Faculty
-          </button>
+          <div style="display: flex; align-items: center; gap: 1rem; flex-wrap: wrap; flex: 1; justify-content: flex-end;">
+            <div style="flex: 1; min-width: 240px; max-width: 360px;">
+              <div class="form-input-group">
+                <i class="fas fa-search form-input-icon"></i>
+                <input type="text" id="facultyDirectorySearchInput" class="form-input"
+                  placeholder="Search by faculty name or ID..." />
+              </div>
+            </div>
+            <button class="btn btn-teal" id="openAddFacultyBtn">
+              <i class="fas fa-user-plus"></i> Add New Faculty
+            </button>
+          </div>
         </div>
 
         <div class="table-responsive">
@@ -967,11 +1003,10 @@
             </div>
 
             <div class="form-group">
-              <label class="form-label">Faculty Instructor</label>
-              <div class="form-input-group">
-                <i class="fas fa-user-tie form-input-icon"></i>
-                <input type="text" id="schedFaculty" class="form-input" placeholder="Prof. Alan Turing" required />
-              </div>
+              <label class="form-label">Registered Faculty Instructor</label>
+              <select id="schedFacultySelect" class="form-select" required>
+                <option value="">-- Select Registered Faculty --</option>
+              </select>
             </div>
 
             <div class="form-group">
@@ -991,6 +1026,7 @@
                 <option value="Thursday">Thursday</option>
                 <option value="Friday">Friday</option>
                 <option value="Saturday">Saturday</option>
+                <option value="Sunday">Sunday</option>
               </select>
             </div>
 
@@ -1012,10 +1048,69 @@
         </div>
 
         <div>
-          <h3 style="margin-bottom: 1.5rem;">Active Academic Timetables</h3>
+          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1rem; flex-wrap: wrap; gap: 0.75rem;">
+            <h3 style="margin: 0;">Active Academic Timetables</h3>
+            <div style="display: flex; gap: 0.75rem; flex-wrap: wrap; flex: 1; justify-content: flex-end;">
+              <div style="min-width: 190px; flex: 1; max-width: 240px;">
+                <select id="adminSchedulesFacultyFilter" class="form-select" style="padding: 0.55rem 0.75rem; font-size: 0.88rem;">
+                  <option value="">All Registered Faculty</option>
+                </select>
+              </div>
+              <div style="min-width: 200px; flex: 1; max-width: 260px;">
+                <div class="form-input-group">
+                  <i class="fas fa-search form-input-icon"></i>
+                  <input type="text" id="adminSchedulesSearchInput" class="form-input"
+                    placeholder="Search subject, sem, room..." />
+                </div>
+              </div>
+            </div>
+          </div>
           <div class="schedule-grid" id="adminSchedulesGrid">
             <!-- Dynamically Populated -->
           </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- TAB 5b: CLASS SESSIONS (COMPLETED & ACTIVE) -->
+    <div class="admin-tab-content" id="adminLiveSessionsTab" style="display: none;">
+      <div class="card">
+        <div
+          style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1.5rem; flex-wrap: wrap; gap: 1rem;">
+          <div>
+            <h3>Conducted &amp; Active Class Sessions</h3>
+            <p style="color: var(--text-muted); font-size: 0.88rem;">Delete completed or test sessions so they no longer count toward student subject totals</p>
+          </div>
+          <div style="display: flex; align-items: center; gap: 1rem; flex-wrap: wrap; flex: 1; justify-content: flex-end;">
+            <div style="flex: 1; min-width: 220px; max-width: 340px;">
+              <div class="form-input-group">
+                <i class="fas fa-search form-input-icon"></i>
+                <input type="text" id="adminSessionsSearchInput" class="form-input"
+                  placeholder="Search by subject, sem, or faculty..." />
+              </div>
+            </div>
+            <button class="btn btn-outline btn-sm btn-danger" id="clearCompletedSessionsBtn">
+              <i class="fas fa-trash-can"></i> Clear All Completed
+            </button>
+          </div>
+        </div>
+
+        <div class="table-responsive">
+          <table class="custom-table">
+            <thead>
+              <tr>
+                <th>Subject</th>
+                <th>Sem &amp; Section</th>
+                <th>Faculty</th>
+                <th>Started</th>
+                <th>Status</th>
+                <th>Action</th>
+              </tr>
+            </thead>
+            <tbody id="adminSessionsTableBody">
+              <!-- Dynamically Populated -->
+            </tbody>
+          </table>
         </div>
       </div>
     </div>
@@ -1032,8 +1127,7 @@
               Classroom Geofencing & Boundary Coordinates
             </h3>
             <p style="color: var(--text-muted); font-size: 0.88rem;">
-              Configure target latitude, longitude, and radius meters. Saved settings apply immediately to all student
-              attendance checks.
+              Enter target latitude &amp; longitude, click anywhere on the map below, or use <strong>Calibrate to My GPS</strong>. Saved settings apply immediately to all student check-ins.
             </p>
           </div>
           <div style="display: flex; gap: 8px; flex-wrap: wrap;">
@@ -1047,7 +1141,7 @@
         </div>
 
         <form id="adminGeofenceForm"
-          style="display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 1rem; align-items: flex-end;">
+          style="display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 1rem; align-items: flex-end;">
           <div>
             <label class="form-label">Classroom / Zone Name</label>
             <input type="text" id="adminGeofenceName" class="form-input" placeholder="e.g. Classroom 101" />
@@ -1067,10 +1161,18 @@
             <input type="number" min="10" max="50000" id="adminGeofenceRadius" class="form-input" placeholder="120"
               required />
           </div>
+          <div>
+            <label class="form-label">Max GPS Accuracy (Meters)</label>
+            <input type="number" min="20" max="500000" id="adminGeofenceAccuracy" class="form-input" placeholder="150"
+              required />
+          </div>
           <div
-            style="grid-column: 1 / -1; display: flex; justify-content: flex-end; align-items: center; flex-wrap: wrap; gap: 1rem; padding-top: 0.75rem; border-top: 1px solid var(--border-glass);">
+            style="grid-column: 1 / -1; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 1rem; padding-top: 0.75rem; border-top: 1px solid var(--border-glass);">
+            <span style="font-size: 0.8rem; color: var(--text-dim);">
+              <i class="fas fa-circle-info" style="color: #38BDF8;"></i> Keep Max GPS Accuracy at <strong>150m</strong> for mobile phones, or raise to <strong>25000m</strong> when testing on a laptop/desktop without GPS hardware.
+            </span>
             <button type="submit" class="btn btn-primary" id="btnSaveGeofenceSettings">
-              <i class="fas fa-save"></i> Save & Apply Geofence
+              <i class="fas fa-save"></i> Save &amp; Apply Geofence
             </button>
           </div>
         </form>
@@ -1285,7 +1387,7 @@
           <i class="fas fa-shield-halved" style="margin-right: 6px;"></i>
           <strong>Security Policy:</strong> Once enrolled and saved, your Face ID is <strong>permanently locked</strong>
           to your student profile to prevent proxy attendance. It <strong>cannot be changed by students</strong> — only
-          an Administrator can reset or modify your Face ID.
+          an Administrator can unlock or reset your Face ID.
         </div>
         <p style="font-size: 0.88rem; color: var(--text-muted); margin-bottom: 1.25rem;">
           Please look straight into the camera in good lighting. Click "Capture Photo" then "Save Official Face ID" to
@@ -1297,10 +1399,15 @@
           <canvas id="enrollCanvas" style="display: none;"></canvas>
           <img id="enrollPreview" style="display: none;" alt="Enrolled Face" />
         </div>
+        <input type="file" id="enrollFaceFileInput" accept="image/*" style="display: none;" />
+        <div id="enrollCamHelpBox" style="display: none; margin-top: 0.75rem; padding: 10px 12px; border-radius: 8px; background: rgba(244, 63, 94, 0.12); border: 1px solid rgba(244, 63, 94, 0.35); color: #FDA4AF; font-size: 0.84rem;"></div>
       </div>
 
-      <div class="modal-footer">
+      <div class="modal-footer" style="flex-wrap: wrap; gap: 8px;">
         <button type="button" class="btn btn-outline" id="cancelEnrollBtn">Cancel</button>
+        <button type="button" class="btn btn-outline" id="uploadEnrollPhotoBtn">
+          <i class="fas fa-arrow-up-from-bracket"></i> Upload Photo
+        </button>
         <button type="button" class="btn btn-outline" id="startEnrollCamBtn">
           <i class="fas fa-video"></i> Start Camera
         </button>
@@ -1335,10 +1442,13 @@
         </div>
 
         <div
-          style="display: flex; justify-content: space-between; align-items: center; padding: 0.75rem 1rem; background: rgba(0,0,0,0.25); border-radius: var(--radius-md); font-size: 0.9rem;">
+          style="display: flex; justify-content: space-between; align-items: center; padding: 0.75rem 1rem; background: rgba(0,0,0,0.25); border-radius: var(--radius-md); font-size: 0.9rem; flex-wrap: wrap; gap: 0.5rem;">
           <div>
-            <span style="color: var(--text-dim);">GPS:</span> <strong id="currentLatText">0.00</strong>, <strong
+            <span style="color: var(--text-dim);">Your GPS:</span> <strong id="currentLatText">0.00</strong>, <strong
               id="currentLngText">0.00</strong>
+          </div>
+          <div>
+            <span style="color: var(--text-dim);">Classroom:</span> <strong id="targetCoordsText" style="color: #FBBF24;">--</strong>
           </div>
           <div>
             <span style="color: var(--text-dim);">Distance:</span> <strong id="radarDistanceMeters"
@@ -1397,16 +1507,6 @@
             <div class="form-input-group">
               <i class="fas fa-envelope form-input-icon"></i>
               <input type="email" id="regStudentEmail" class="form-input" placeholder="student@college.edu" required />
-            </div>
-          </div>
-
-          <div class="form-group">
-            <label class="form-label">Initial Login Password</label>
-            <div class="form-input-group">
-              <i class="fas fa-lock form-input-icon"></i>
-              <input type="password" id="regStudentPassword" class="form-input" placeholder="Min 6 characters" required
-                minlength="6" />
-              <i class="fas fa-eye form-input-toggle"></i>
             </div>
           </div>
 
@@ -1563,68 +1663,6 @@
           <button type="button" class="btn btn-outline" id="cancelAddFacultyBtn">Cancel</button>
           <button type="submit" class="btn btn-teal" id="saveFacultyBtn">
             <i class="fas fa-user-plus"></i> Create Faculty Account
-          </button>
-        </div>
-      </form>
-    </div>
-  </div>
-
-  <!-- ============================================================
-       MODAL 7: CHANGE ACCOUNT PASSWORD (STUDENT SELF-SERVICE)
-       ============================================================ -->
-  <div class="modal-overlay" id="changePasswordModal">
-    <div class="modal-content" style="max-width: 480px;">
-      <div class="modal-header">
-        <div style="display: flex; align-items: center; gap: 10px;">
-          <i class="fas fa-key" style="color: #60A5FA; font-size: 1.3rem;"></i>
-          <h3>Change Password</h3>
-        </div>
-        <button class="btn btn-outline btn-sm" id="closeChangePasswordModalBtn">
-          <i class="fas fa-times"></i>
-        </button>
-      </div>
-
-      <form id="changePasswordForm">
-        <div class="modal-body">
-          <p style="font-size: 0.88rem; color: var(--text-muted); margin-bottom: 1rem;">
-            Update the initial password assigned by Admin to a personal password of your choice.
-          </p>
-
-          <div class="form-group">
-            <label class="form-label" for="currentPasswordInput">Current Password</label>
-            <div class="form-input-group">
-              <i class="fas fa-lock form-input-icon"></i>
-              <input type="password" id="currentPasswordInput" class="form-input"
-                placeholder="Enter current password" required />
-              <i class="fas fa-eye form-input-toggle"></i>
-            </div>
-          </div>
-
-          <div class="form-group">
-            <label class="form-label" for="newPasswordInput">New Password</label>
-            <div class="form-input-group">
-              <i class="fas fa-shield-halved form-input-icon"></i>
-              <input type="password" id="newPasswordInput" class="form-input"
-                placeholder="Minimum 6 characters" required minlength="6" />
-              <i class="fas fa-eye form-input-toggle"></i>
-            </div>
-          </div>
-
-          <div class="form-group">
-            <label class="form-label" for="confirmNewPasswordInput">Confirm New Password</label>
-            <div class="form-input-group">
-              <i class="fas fa-check-double form-input-icon"></i>
-              <input type="password" id="confirmNewPasswordInput" class="form-input"
-                placeholder="Re-enter new password" required minlength="6" />
-              <i class="fas fa-eye form-input-toggle"></i>
-            </div>
-          </div>
-        </div>
-
-        <div class="modal-footer">
-          <button type="button" class="btn btn-outline" id="cancelChangePasswordBtn">Cancel</button>
-          <button type="submit" class="btn btn-primary" id="saveChangePasswordBtn">
-            <i class="fas fa-check"></i> Update Password
           </button>
         </div>
       </form>

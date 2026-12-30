@@ -10,10 +10,7 @@ import {
   onAuthStateChanged,
   createUserWithEmailAndPassword,
   deleteUser,
-  sendPasswordResetEmail,
-  updatePassword,
-  EmailAuthProvider,
-  reauthenticateWithCredential
+  sendPasswordResetEmail
 } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
 import { 
   getFirestore, 
@@ -73,9 +70,6 @@ export {
   createUserWithEmailAndPassword,
   deleteUser,
   sendPasswordResetEmail,
-  updatePassword,
-  EmailAuthProvider,
-  reauthenticateWithCredential,
   // Firestore methods
   collection,
   doc,

@@ -19,7 +19,7 @@ import {
 } from "./firebase-config.js";
 import { showToast, currentUser, playSoundFeedback, adminCreateFacultyAccount, adminCreateStudentAccount } from "./auth.js";
 import { CLASSROOM_CONFIG, loadClassroomConfig, updateClassroomConfig } from "./student.js";
-import { escapeHtml, safeImageUrl } from "./utils.js";
+import { escapeHtml, safeImageUrl, parseTimeToMinutes } from "./utils.js";
 
 let adminGeofenceCircle = null;
 
@@ -35,6 +35,7 @@ let departmentDoughnutChart = null;
 let allAttendanceRecords = [];
 let allStudentsList = [];
 let allFacultyList = [];
+let allSchedulesList = [];
 let allSessionsList = [];
 let studentRegPhoto = null;
 let regCamStream = null;
@@ -151,10 +152,142 @@ export function listenToAdminSessions() {
   const q = query(collection(db, "live_sessions"));
   adminSessionsUnsubscribe = onSnapshot(q, (snapshot) => {
     allSessionsList = snapshot.docs.map(d => ({ id: d.id, ...d.data() }));
+    allSessionsList.sort((a, b) => {
+      const timeA = getSessionStartDate(a)?.getTime() || 0;
+      const timeB = getSessionStartDate(b)?.getTime() || 0;
+      return timeB - timeA;
+    });
+    filterAdminSessions();
     refreshAdminAnalytics();
   }, (err) => {
     console.warn("Could not listen to live_sessions:", err.message);
   });
+}
+
+export function renderAdminSessionsTable(sessionsList) {
+  const tbody = document.getElementById("adminSessionsTableBody");
+  if (!tbody) return;
+
+  if (allSessionsList.length === 0) {
+    tbody.innerHTML = `<tr><td colspan="6" style="text-align: center; color: var(--text-dim); padding: 2.5rem;">No class sessions recorded yet.</td></tr>`;
+    return;
+  }
+
+  if (sessionsList.length === 0) {
+    tbody.innerHTML = `<tr><td colspan="6" style="text-align: center; color: var(--text-dim); padding: 2.5rem;">No sessions match your search query.</td></tr>`;
+    return;
+  }
+
+  const nowMs = Date.now();
+  let html = "";
+  sessionsList.forEach(sess => {
+    const startDate = getSessionStartDate(sess);
+    const dateFormatted = startDate
+      ? `${startDate.toLocaleDateString()} ${startDate.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
+      : "N/A";
+    const concluded = isSessionConcluded(sess, nowMs);
+    const safeId = escapeHtml(sess.id);
+    const safeSubject = escapeHtml(sess.subject || "Course");
+    const safeRoom = escapeHtml(sess.room || "101");
+    const safeSem = escapeHtml(sess.semester || "1");
+    const safeSec = escapeHtml(sess.section || "A");
+    const safeFaculty = escapeHtml(sess.facultyName || sess.facultyEmail || "Faculty");
+
+    html += `
+      <tr>
+        <td>
+          <strong>${safeSubject}</strong><br/>
+          <small style="color:var(--text-dim);">Room ${safeRoom}</small>
+        </td>
+        <td><span class="brand-badge">Sem ${safeSem} (${safeSec})</span></td>
+        <td>${safeFaculty}</td>
+        <td>${escapeHtml(dateFormatted)}</td>
+        <td>
+          ${concluded ? `
+            <span class="status-badge" style="background: rgba(148, 163, 184, 0.15); color: #94A3B8;">
+              <i class="fas fa-flag-checkered"></i> Completed
+            </span>
+          ` : `
+            <span class="status-badge status-present">
+              <i class="fas fa-broadcast-tower"></i> Active
+            </span>
+          `}
+        </td>
+        <td>
+          <button class="btn btn-outline btn-sm btn-danger admin-delete-session-btn" data-session-id="${safeId}" title="Delete session">
+            <i class="fas fa-trash-can"></i> Delete
+          </button>
+        </td>
+      </tr>
+    `;
+  });
+
+  tbody.innerHTML = html;
+  tbody.querySelectorAll(".admin-delete-session-btn").forEach(btn => {
+    btn.addEventListener("click", () => window.deleteLiveSession(btn.dataset.sessionId));
+  });
+}
+
+export function filterAdminSessions() {
+  const searchInput = document.getElementById("adminSessionsSearchInput");
+  const queryText = searchInput ? searchInput.value.toLowerCase().trim() : "";
+
+  if (!queryText) {
+    renderAdminSessionsTable(allSessionsList);
+    return;
+  }
+
+  const filtered = allSessionsList.filter(s => {
+    const subj = (s.subject || "").toLowerCase();
+    const sem = String(s.semester || "").toLowerCase();
+    const sec = String(s.section || "").toLowerCase();
+    const fac = (s.facultyName || s.facultyEmail || "").toLowerCase();
+    return subj.includes(queryText) || sem.includes(queryText) || sec.includes(queryText) || fac.includes(queryText);
+  });
+
+  renderAdminSessionsTable(filtered);
+}
+
+window.deleteLiveSession = async function(sessionId) {
+  if (!confirm("Delete this class session? It will no longer count toward student total classes.")) return;
+
+  try {
+    await deleteDoc(doc(db, "live_sessions", sessionId));
+    try {
+      await deleteDoc(doc(db, "session_pins", sessionId));
+    } catch (pinErr) {
+      // Ignore if session_pins doc was already removed
+    }
+    showToast("Class session deleted.", "info");
+  } catch (e) {
+    showToast("Failed to delete session: " + e.message, "error");
+  }
+};
+
+export async function clearCompletedSessions() {
+  const nowMs = Date.now();
+  const completed = allSessionsList.filter(s => isSessionConcluded(s, nowMs));
+  if (completed.length === 0) {
+    showToast("No completed sessions to remove.", "info");
+    return;
+  }
+
+  if (!confirm(`Delete all ${completed.length} completed class session(s)?\n\nThis removes their held-session counts (e.g. 0/7) from student and defaulter analytics.`)) return;
+
+  try {
+    await Promise.all(completed.map(async (s) => {
+      await deleteDoc(doc(db, "live_sessions", s.id));
+      try {
+        await deleteDoc(doc(db, "session_pins", s.id));
+      } catch (e) {
+        // Ignore missing pin doc
+      }
+    }));
+    showToast(`Deleted ${completed.length} completed class session(s).`, "success");
+    playSoundFeedback("success");
+  } catch (e) {
+    showToast("Failed to clear completed sessions: " + e.message, "error");
+  }
 }
 
 // Render Attendance Table
@@ -358,8 +491,6 @@ export function listenToAdminStudents() {
   if (adminStudentsUnsubscribe) adminStudentsUnsubscribe();
 
   const totalStudentsEl = document.getElementById("adminTotalStudentsCount");
-  const studentTbody = document.getElementById("adminStudentsTableBody");
-
   const q = query(collection(db, "students"));
 
   adminStudentsUnsubscribe = onSnapshot(q, (snapshot) => {
@@ -368,149 +499,344 @@ export function listenToAdminStudents() {
     if (totalStudentsEl) totalStudentsEl.textContent = allStudentsList.length.toString();
 
     refreshAdminAnalytics();
-
-    if (studentTbody) {
-      if (allStudentsList.length === 0) {
-        studentTbody.innerHTML = `<tr><td colspan="7" style="text-align: center; color: var(--text-dim); padding: 2.5rem;">No registered students found.</td></tr>`;
-        return;
-      }
-
-      let html = "";
-      allStudentsList.forEach(st => {
-        const photoUrl = safeImageUrl(st.photoDataUrl);
-        const hasPhoto = !!photoUrl;
-        const isLocked = hasPhoto && st.faceIdLocked !== false;
-        const safeId = escapeHtml(st.id);
-        const safeName = escapeHtml(st.studentName || "N/A");
-        const safeDisplayName = escapeHtml(st.studentName || st.usn || st.id);
-        const safeEmail = escapeHtml(st.email || "");
-        const safeUsn = escapeHtml(st.usn || st.id);
-        const safeDept = escapeHtml(st.department || "General");
-        const safeSem = escapeHtml(st.semester || "1");
-        const safeSec = escapeHtml(st.section || "A");
-        const safeCollege = escapeHtml(st.collegeName || "Main Campus");
-
-        html += `
-          <tr>
-            <td>
-              <div style="display: flex; align-items: center; gap: 12px;">
-                <div class="user-avatar-small">
-                  ${hasPhoto ? `<img src="${photoUrl}" alt="Face" />` : `<i class="fas fa-user-graduate"></i>`}
-                </div>
-                <div>
-                  <div style="font-weight: 700;">${safeName}</div>
-                  <div style="font-size: 0.8rem; color: var(--text-dim);">${safeEmail}</div>
-                </div>
-              </div>
-            </td>
-            <td><span class="brand-badge" style="font-size: 0.8rem;">${safeUsn}</span></td>
-            <td>${safeDept}</td>
-            <td>Sem ${safeSem} (${safeSec})</td>
-            <td>${safeCollege}</td>
-            <td>
-              ${isLocked ? `
-                <span class="status-badge" style="background: rgba(16, 185, 129, 0.15); color: #34D399; border: 1px solid rgba(16, 185, 129, 0.35); font-size: 0.78rem;">
-                  <i class="fas fa-lock"></i> Locked
-                </span>
-              ` : hasPhoto ? `
-                <span class="status-badge" style="background: rgba(56, 189, 248, 0.15); color: #38BDF8; border: 1px solid rgba(56, 189, 248, 0.35); font-size: 0.78rem;">
-                  <i class="fas fa-circle-check"></i> Enrolled
-                </span>
-              ` : `
-                <span class="status-badge" style="background: rgba(245, 158, 11, 0.15); color: #F59E0B; border: 1px solid rgba(245, 158, 11, 0.35); font-size: 0.78rem;">
-                  <i class="fas fa-circle-exclamation"></i> Not Enrolled
-                </span>
-              `}
-            </td>
-            <td>
-              <div style="display: flex; gap: 6px; align-items: center; flex-wrap: wrap;">
-                ${hasPhoto ? `
-                  <button class="btn btn-outline btn-sm admin-reset-face-btn" style="border-color: #F59E0B; color: #F59E0B; padding: 4px 8px; font-size: 0.75rem;" data-student-id="${safeId}" data-student-name="${safeDisplayName}" title="Reset & Unlock Face ID (Allows student to re-setup)">
-                    <i class="fas fa-unlock"></i> Reset Face
-                  </button>
-                  <button class="btn btn-outline btn-sm admin-change-face-btn" style="border-color: #38BDF8; color: #38BDF8; padding: 4px 8px; font-size: 0.75rem;" data-student-id="${safeId}" data-student-name="${safeDisplayName}" title="Upload New Official Face Photo">
-                    <i class="fas fa-camera"></i> Change Photo
-                  </button>
-                ` : `
-                  <button class="btn btn-outline btn-sm admin-change-face-btn" style="border-color: #38BDF8; color: #38BDF8; padding: 4px 8px; font-size: 0.75rem;" data-student-id="${safeId}" data-student-name="${safeDisplayName}" title="Upload Official Face Photo for Student">
-                    <i class="fas fa-camera"></i> Upload Face
-                  </button>
-                `}
-                <button class="btn btn-outline btn-sm btn-danger admin-delete-student-btn" style="padding: 4px 8px; font-size: 0.75rem;" data-student-id="${safeId}" title="Delete Student Record">
-                  <i class="fas fa-trash-can"></i>
-                </button>
-              </div>
-            </td>
-          </tr>
-        `;
-      });
-      studentTbody.innerHTML = html;
-      studentTbody.querySelectorAll(".admin-reset-face-btn").forEach(btn => {
-        btn.addEventListener("click", () => window.adminResetStudentFace(btn.dataset.studentId, encodeURIComponent(btn.dataset.studentName)));
-      });
-      studentTbody.querySelectorAll(".admin-change-face-btn").forEach(btn => {
-        btn.addEventListener("click", () => window.adminPromptChangeFace(btn.dataset.studentId, encodeURIComponent(btn.dataset.studentName)));
-      });
-      studentTbody.querySelectorAll(".admin-delete-student-btn").forEach(btn => {
-        btn.addEventListener("click", () => window.deleteStudentProfile(btn.dataset.studentId));
-      });
-    }
+    renderStudentDirectoryFilters();
+    filterStudentsDirectory();
   });
+}
+
+function renderStudentDirectoryFilters() {
+  const semSelect = document.getElementById("studentDirectorySemFilter");
+  const secSelect = document.getElementById("studentDirectorySecFilter");
+  const pillsContainer = document.getElementById("studentSemSummaryPills");
+
+  const semCounts = {};
+  const secCounts = {};
+  allStudentsList.forEach(st => {
+    const sem = String(st.semester || "1").trim().toUpperCase();
+    const sec = String(st.section || "A").trim().toUpperCase();
+    semCounts[sem] = (semCounts[sem] || 0) + 1;
+    secCounts[sec] = (secCounts[sec] || 0) + 1;
+  });
+
+  const sortedSems = Object.keys(semCounts).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+  const sortedSecs = Object.keys(secCounts).sort();
+
+  if (semSelect) {
+    const prevSem = semSelect.value;
+    let html = `<option value="">All Semesters (${allStudentsList.length})</option>`;
+    sortedSems.forEach(sem => {
+      const safeSem = escapeHtml(sem);
+      html += `<option value="${safeSem}">Sem ${safeSem} (${semCounts[sem]})</option>`;
+    });
+    semSelect.innerHTML = html;
+    if (prevSem && semCounts[prevSem]) semSelect.value = prevSem;
+  }
+
+  if (secSelect) {
+    const prevSec = secSelect.value;
+    let html = `<option value="">All Sections</option>`;
+    sortedSecs.forEach(sec => {
+      const safeSec = escapeHtml(sec);
+      html += `<option value="${safeSec}">Sec ${safeSec} (${secCounts[sec]})</option>`;
+    });
+    secSelect.innerHTML = html;
+    if (prevSec && secCounts[prevSec]) secSelect.value = prevSec;
+  }
+
+  if (pillsContainer) {
+    const activeSem = semSelect ? semSelect.value : "";
+    const makePillStyle = (isActive) => isActive
+      ? "padding: 5px 12px; border-radius: 999px; font-size: 0.78rem; font-weight: 700; cursor: pointer; border: 1px solid rgba(99, 102, 241, 0.7); background: rgba(99, 102, 241, 0.22); color: #A5B4FC;"
+      : "padding: 5px 12px; border-radius: 999px; font-size: 0.78rem; font-weight: 600; cursor: pointer; border: 1px solid var(--border-glass); background: transparent; color: var(--text-muted);";
+
+    let pillsHtml = `<button type="button" class="sem-summary-pill" data-sem="" style="${makePillStyle(!activeSem)}">All (${allStudentsList.length})</button>`;
+    sortedSems.forEach(sem => {
+      const safeSem = escapeHtml(sem);
+      pillsHtml += `<button type="button" class="sem-summary-pill" data-sem="${safeSem}" style="${makePillStyle(activeSem === sem)}">Sem ${safeSem} (${semCounts[sem]})</button>`;
+    });
+    pillsContainer.innerHTML = pillsHtml;
+
+    pillsContainer.querySelectorAll(".sem-summary-pill").forEach(btn => {
+      btn.addEventListener("click", () => {
+        if (semSelect) semSelect.value = btn.dataset.sem || "";
+        filterStudentsDirectory();
+      });
+    });
+  }
+}
+
+export function renderAdminStudentsTable(studentsList) {
+  const studentTbody = document.getElementById("adminStudentsTableBody");
+  if (!studentTbody) return;
+
+  if (allStudentsList.length === 0) {
+    studentTbody.innerHTML = `<tr><td colspan="7" style="text-align: center; color: var(--text-dim); padding: 2.5rem;">No registered students found.</td></tr>`;
+    return;
+  }
+
+  if (studentsList.length === 0) {
+    studentTbody.innerHTML = `<tr><td colspan="7" style="text-align: center; color: var(--text-dim); padding: 2.5rem;">No students match your search query.</td></tr>`;
+    return;
+  }
+
+  let html = "";
+  studentsList.forEach(st => {
+    const photoUrl = safeImageUrl(st.photoDataUrl);
+    const hasPhoto = !!photoUrl;
+    const isUnlockedForSetup = st.faceIdLocked === false;
+    const safeId = escapeHtml(st.id);
+    const safeName = escapeHtml(st.studentName || "N/A");
+    const safeDisplayName = escapeHtml(st.studentName || st.usn || st.id);
+    const safeEmail = escapeHtml(st.email || "");
+    const safeUsn = escapeHtml(st.usn || st.id);
+    const safeDept = escapeHtml(st.department || "General");
+    const safeSem = escapeHtml(st.semester || "1");
+    const safeSec = escapeHtml(st.section || "A");
+    const safeCollege = escapeHtml(st.collegeName || "Main Campus");
+
+    html += `
+      <tr>
+        <td>
+          <div style="display: flex; align-items: center; gap: 12px;">
+            <div class="user-avatar-small">
+              ${hasPhoto ? `<img src="${photoUrl}" alt="Face" />` : `<i class="fas fa-user-graduate"></i>`}
+            </div>
+            <div>
+              <div style="font-weight: 700;">${safeName}</div>
+              <div style="font-size: 0.8rem; color: var(--text-dim);">${safeEmail}</div>
+            </div>
+          </div>
+        </td>
+        <td><span class="brand-badge" style="font-size: 0.8rem;">${safeUsn}</span></td>
+        <td>${safeDept}</td>
+        <td>Sem ${safeSem} (${safeSec})</td>
+        <td>${safeCollege}</td>
+        <td>
+          ${isUnlockedForSetup ? `
+            <span class="status-badge" style="background: rgba(56, 189, 248, 0.15); color: #38BDF8; border: 1px solid rgba(56, 189, 248, 0.35); font-size: 0.78rem;">
+              <i class="fas fa-unlock"></i> 1-Time Setup Allowed
+            </span>
+          ` : hasPhoto ? `
+            <span class="status-badge" style="background: rgba(16, 185, 129, 0.15); color: #34D399; border: 1px solid rgba(16, 185, 129, 0.35); font-size: 0.78rem;">
+              <i class="fas fa-lock"></i> Locked (Enrolled)
+            </span>
+          ` : `
+            <span class="status-badge" style="background: rgba(245, 158, 11, 0.15); color: #F59E0B; border: 1px solid rgba(245, 158, 11, 0.35); font-size: 0.78rem;">
+              <i class="fas fa-lock"></i> Not Enrolled (Locked)
+            </span>
+          `}
+        </td>
+        <td>
+          <div style="display: flex; gap: 6px; align-items: center; flex-wrap: wrap;">
+            ${isUnlockedForSetup ? `
+              <button class="btn btn-outline btn-sm admin-lock-face-btn" style="border-color: #94A3B8; color: #CBD5E1; padding: 4px 8px; font-size: 0.75rem;" data-student-id="${safeId}" data-student-name="${safeDisplayName}" title="Revoke 1-Time Face ID Setup Permission">
+                <i class="fas fa-lock"></i> Lock Setup
+              </button>
+            ` : hasPhoto ? `
+              <button class="btn btn-outline btn-sm admin-reset-face-btn" style="border-color: #F59E0B; color: #F59E0B; padding: 4px 8px; font-size: 0.75rem;" data-student-id="${safeId}" data-student-name="${safeDisplayName}" title="Reset Photo & Grant 1-Time Re-Enrollment Permission">
+                <i class="fas fa-unlock"></i> Reset &amp; Allow (1x)
+              </button>
+            ` : `
+              <button class="btn btn-outline btn-sm admin-allow-face-btn" style="border-color: #10B981; color: #34D399; padding: 4px 8px; font-size: 0.75rem;" data-student-id="${safeId}" data-student-name="${safeDisplayName}" title="Grant Student 1-Time Permission to Enroll Face ID via Camera">
+                <i class="fas fa-key"></i> Allow Setup (1x)
+              </button>
+            `}
+            <button class="btn btn-outline btn-sm admin-change-face-btn" style="border-color: #38BDF8; color: #38BDF8; padding: 4px 8px; font-size: 0.75rem;" data-student-id="${safeId}" data-student-name="${safeDisplayName}" title="${hasPhoto ? "Upload New Official Face Photo" : "Upload Official Face Photo for Student"}">
+              <i class="fas fa-camera"></i> ${hasPhoto ? "Change Photo" : "Upload Face"}
+            </button>
+            <button class="btn btn-outline btn-sm btn-danger admin-delete-student-btn" style="padding: 4px 8px; font-size: 0.75rem;" data-student-id="${safeId}" title="Remove Student">
+              <i class="fas fa-trash-can"></i> Remove
+            </button>
+          </div>
+        </td>
+      </tr>
+    `;
+  });
+  studentTbody.innerHTML = html;
+  studentTbody.querySelectorAll(".admin-allow-face-btn").forEach(btn => {
+    btn.addEventListener("click", () => window.adminAllowStudentFaceSetup(btn.dataset.studentId, encodeURIComponent(btn.dataset.studentName)));
+  });
+  studentTbody.querySelectorAll(".admin-lock-face-btn").forEach(btn => {
+    btn.addEventListener("click", () => window.adminLockStudentFace(btn.dataset.studentId, encodeURIComponent(btn.dataset.studentName)));
+  });
+  studentTbody.querySelectorAll(".admin-reset-face-btn").forEach(btn => {
+    btn.addEventListener("click", () => window.adminResetStudentFace(btn.dataset.studentId, encodeURIComponent(btn.dataset.studentName)));
+  });
+  studentTbody.querySelectorAll(".admin-change-face-btn").forEach(btn => {
+    btn.addEventListener("click", () => window.adminPromptChangeFace(btn.dataset.studentId, encodeURIComponent(btn.dataset.studentName)));
+  });
+  studentTbody.querySelectorAll(".admin-delete-student-btn").forEach(btn => {
+    btn.addEventListener("click", () => window.deleteStudentProfile(btn.dataset.studentId));
+  });
+}
+
+export function filterStudentsDirectory() {
+  const searchInput = document.getElementById("studentDirectorySearchInput");
+  const semSelect = document.getElementById("studentDirectorySemFilter");
+  const secSelect = document.getElementById("studentDirectorySecFilter");
+  const countLabel = document.getElementById("studentDirectoryCountLabel");
+  const pillsContainer = document.getElementById("studentSemSummaryPills");
+
+  const queryText = searchInput ? searchInput.value.toLowerCase().trim() : "";
+  const selectedSem = semSelect ? semSelect.value.trim().toUpperCase() : "";
+  const selectedSec = secSelect ? secSelect.value.trim().toUpperCase() : "";
+
+  if (pillsContainer) {
+    pillsContainer.querySelectorAll(".sem-summary-pill").forEach(btn => {
+      const isActive = (btn.dataset.sem || "") === selectedSem;
+      btn.style.borderColor = isActive ? "rgba(99, 102, 241, 0.7)" : "var(--border-glass)";
+      btn.style.background = isActive ? "rgba(99, 102, 241, 0.22)" : "transparent";
+      btn.style.color = isActive ? "#A5B4FC" : "var(--text-muted)";
+      btn.style.fontWeight = isActive ? "700" : "600";
+    });
+  }
+
+  const filtered = allStudentsList.filter(st => {
+    const stuSem = String(st.semester || "1").trim().toUpperCase();
+    const stuSec = String(st.section || "A").trim().toUpperCase();
+    if (selectedSem && stuSem !== selectedSem) return false;
+    if (selectedSec && stuSec !== selectedSec) return false;
+
+    if (!queryText) return true;
+    const name = (st.studentName || "").toLowerCase();
+    const usn = (st.usn || st.id || "").toLowerCase();
+    const email = (st.email || "").toLowerCase();
+    const dept = (st.department || "").toLowerCase();
+    return name.includes(queryText) || usn.includes(queryText) || email.includes(queryText) || dept.includes(queryText);
+  });
+
+  if (countLabel) {
+    const semPart = selectedSem ? ` in Sem ${selectedSem}` : "";
+    const secPart = selectedSec ? ` (Sec ${selectedSec})` : "";
+    countLabel.textContent = `Showing ${filtered.length} of ${allStudentsList.length} students${semPart}${secPart}`;
+  }
+
+  renderAdminStudentsTable(filtered);
 }
 
 // 3. Realtime Faculty Directory
 export function listenToAdminFaculty() {
   if (adminFacultyUnsubscribe) adminFacultyUnsubscribe();
 
-  const facultyTbody = document.getElementById("adminFacultyTableBody");
   const q = query(collection(db, "faculty"));
 
   adminFacultyUnsubscribe = onSnapshot(q, (snapshot) => {
     allFacultyList = snapshot.docs.map(d => ({ id: d.id, ...d.data() }));
-
-    if (!facultyTbody) return;
-
-    if (allFacultyList.length === 0) {
-      facultyTbody.innerHTML = `<tr><td colspan="5" style="text-align:center; color:var(--text-dim); padding:2rem;">No faculty profiles registered yet.</td></tr>`;
-      return;
-    }
-
-    let html = "";
-    allFacultyList.forEach(f => {
-      const safeName = escapeHtml(f.name || "Faculty");
-      const safeEmail = escapeHtml(f.email || "");
-      const safeFacId = escapeHtml(f.facultyId || f.id);
-      const safeDept = escapeHtml(f.department || "CSE");
-      const safeDesig = escapeHtml(f.designation || "Faculty");
-      const safeDocId = escapeHtml(f.id);
-
-      html += `
-        <tr>
-          <td>
-            <div style="display:flex; align-items:center; gap:10px;">
-              <div class="user-avatar-small"><i class="fas fa-chalkboard-user"></i></div>
-              <div>
-                <strong>${safeName}</strong>
-                <div style="font-size:0.8rem; color:var(--text-dim);">${safeEmail}</div>
-              </div>
-            </div>
-          </td>
-          <td><span class="brand-badge">${safeFacId}</span></td>
-          <td>${safeDept}</td>
-          <td>${safeDesig}</td>
-          <td>
-            <button class="btn btn-outline btn-sm btn-danger admin-delete-faculty-btn" data-faculty-id="${safeDocId}">
-              <i class="fas fa-trash-can"></i>
-            </button>
-          </td>
-        </tr>
-      `;
-    });
-    facultyTbody.innerHTML = html;
-    facultyTbody.querySelectorAll(".admin-delete-faculty-btn").forEach(btn => {
-      btn.addEventListener("click", () => window.deleteFacultyProfile(btn.dataset.facultyId));
-    });
+    filterFacultyDirectory();
+    populateScheduleFacultyDropdowns();
+    filterAdminSchedules();
   });
+}
+
+function populateScheduleFacultyDropdowns() {
+  const createSelect = document.getElementById("schedFacultySelect");
+  const filterSelect = document.getElementById("adminSchedulesFacultyFilter");
+
+  if (createSelect) {
+    const prevVal = createSelect.value;
+    let html = allFacultyList.length === 0
+      ? `<option value="">-- No registered faculty yet (Add in Faculty Directory) --</option>`
+      : `<option value="">-- Select Registered Faculty --</option>`;
+
+    allFacultyList.forEach(f => {
+      const safeDocId = escapeHtml(f.id);
+      const safeName = escapeHtml(f.name || f.email || "Faculty");
+      const safeFacId = escapeHtml(f.facultyId || f.id);
+      const safeDept = escapeHtml(f.department || "General");
+      html += `<option value="${safeDocId}">${safeName} (${safeFacId} • ${safeDept})</option>`;
+    });
+
+    createSelect.innerHTML = html;
+    if (prevVal && allFacultyList.some(f => f.id === prevVal)) {
+      createSelect.value = prevVal;
+    }
+  }
+
+  if (filterSelect) {
+    const prevFilter = filterSelect.value;
+    let filterHtml = `<option value="">All Registered Faculty</option>`;
+    allFacultyList.forEach(f => {
+      const safeDocId = escapeHtml(f.id);
+      const safeName = escapeHtml(f.name || f.email || "Faculty");
+      const safeFacId = escapeHtml(f.facultyId || f.id);
+      filterHtml += `<option value="${safeDocId}">${safeName} (${safeFacId})</option>`;
+    });
+    filterSelect.innerHTML = filterHtml;
+    if (prevFilter && allFacultyList.some(f => f.id === prevFilter)) {
+      filterSelect.value = prevFilter;
+    }
+  }
+}
+
+export function renderAdminFacultyTable(facultyList) {
+  const facultyTbody = document.getElementById("adminFacultyTableBody");
+  if (!facultyTbody) return;
+
+  if (allFacultyList.length === 0) {
+    facultyTbody.innerHTML = `<tr><td colspan="5" style="text-align:center; color:var(--text-dim); padding:2rem;">No faculty profiles registered yet.</td></tr>`;
+    return;
+  }
+
+  if (facultyList.length === 0) {
+    facultyTbody.innerHTML = `<tr><td colspan="5" style="text-align:center; color:var(--text-dim); padding:2rem;">No faculty match your search query.</td></tr>`;
+    return;
+  }
+
+  let html = "";
+  facultyList.forEach(f => {
+    const safeName = escapeHtml(f.name || "Faculty");
+    const safeEmail = escapeHtml(f.email || "");
+    const safeFacId = escapeHtml(f.facultyId || f.id);
+    const safeDept = escapeHtml(f.department || "CSE");
+    const safeDesig = escapeHtml(f.designation || "Faculty");
+    const safeDocId = escapeHtml(f.id);
+
+    html += `
+      <tr>
+        <td>
+          <div style="display:flex; align-items:center; gap:10px;">
+            <div class="user-avatar-small"><i class="fas fa-chalkboard-user"></i></div>
+            <div>
+              <strong>${safeName}</strong>
+              <div style="font-size:0.8rem; color:var(--text-dim);">${safeEmail}</div>
+            </div>
+          </div>
+        </td>
+        <td><span class="brand-badge">${safeFacId}</span></td>
+        <td>${safeDept}</td>
+        <td>${safeDesig}</td>
+        <td>
+          <button class="btn btn-outline btn-sm btn-danger admin-delete-faculty-btn" data-faculty-id="${safeDocId}" title="Remove Faculty">
+            <i class="fas fa-trash-can"></i> Remove
+          </button>
+        </td>
+      </tr>
+    `;
+  });
+  facultyTbody.innerHTML = html;
+  facultyTbody.querySelectorAll(".admin-delete-faculty-btn").forEach(btn => {
+    btn.addEventListener("click", () => window.deleteFacultyProfile(btn.dataset.facultyId));
+  });
+}
+
+export function filterFacultyDirectory() {
+  const searchInput = document.getElementById("facultyDirectorySearchInput");
+  const queryText = searchInput ? searchInput.value.toLowerCase().trim() : "";
+
+  if (!queryText) {
+    renderAdminFacultyTable(allFacultyList);
+    return;
+  }
+
+  const filtered = allFacultyList.filter(f => {
+    const name = (f.name || "").toLowerCase();
+    const facId = (f.facultyId || f.id || "").toLowerCase();
+    const email = (f.email || "").toLowerCase();
+    const dept = (f.department || "").toLowerCase();
+    return name.includes(queryText) || facId.includes(queryText) || email.includes(queryText) || dept.includes(queryText);
+  });
+
+  renderAdminFacultyTable(filtered);
 }
 
 // Global Delete Student & Faculty Profiles
@@ -542,11 +868,47 @@ window.deleteFacultyProfile = async function(facId) {
   }
 };
 
-// Admin Action: Reset & Unlock a Student's Face ID
+// Admin Action: Grant 1-Time Face ID Camera Setup Permission (without clearing existing status)
+window.adminAllowStudentFaceSetup = async function(studentId, encodedName) {
+  const name = decodeURIComponent(encodedName);
+  const confirmed = confirm(
+    `Grant 1-Time Face ID Camera Setup Permission to:\n${name} (${studentId})?\n\nThe student will be allowed to capture & save their Face ID once, and it will automatically lock again immediately after.`
+  );
+  if (!confirmed) return;
+
+  try {
+    await updateDoc(doc(db, "students", studentId), {
+      faceIdLocked: false,
+      faceUnlockedAt: serverTimestamp(),
+      faceUnlockedBy: currentUser?.email || "Admin"
+    });
+    showToast(`1-time Face ID setup permission granted to ${name} [${studentId}].`, "success");
+    playSoundFeedback("success");
+  } catch (e) {
+    showToast("Error granting permission: " + e.message, "error");
+  }
+};
+
+// Admin Action: Revoke 1-Time Setup Permission & Re-lock
+window.adminLockStudentFace = async function(studentId, encodedName) {
+  const name = decodeURIComponent(encodedName);
+  try {
+    await updateDoc(doc(db, "students", studentId), {
+      faceIdLocked: true,
+      faceLockedAt: serverTimestamp(),
+      faceLockedBy: currentUser?.email || "Admin"
+    });
+    showToast(`Face ID setup locked for ${name} [${studentId}].`, "info");
+  } catch (e) {
+    showToast("Error locking Face ID: " + e.message, "error");
+  }
+};
+
+// Admin Action: Reset & Unlock a Student's Face ID (Grants 1-time re-enrollment)
 window.adminResetStudentFace = async function(studentId, encodedName) {
   const name = decodeURIComponent(encodedName);
   const confirmed = confirm(
-    `Reset & Unlock Face ID for:\n${name} (${studentId})?\n\nThis will remove their currently registered biometric photo and unlock their account. The student will be allowed to setup a new official Face ID on their next login.`
+    `Reset Face ID & Grant 1-Time Setup Permission for:\n${name} (${studentId})?\n\nThis removes their current photo and lets them enroll a new Face ID once, then automatically locks it again.`
   );
   if (!confirmed) return;
 
@@ -557,7 +919,7 @@ window.adminResetStudentFace = async function(studentId, encodedName) {
       faceResetAt: serverTimestamp(),
       faceResetBy: currentUser?.email || "Admin"
     });
-    showToast(`Face ID for ${name} [${studentId}] unlocked & reset successfully.`, "success");
+    showToast(`Face ID for ${name} [${studentId}] reset — 1-time setup permission granted.`, "success");
     playSoundFeedback("success");
   } catch (e) {
     showToast("Error resetting Face ID: " + e.message, "error");
@@ -630,76 +992,155 @@ window.adminPromptChangeFace = function(studentId, encodedName) {
 export function listenToAdminSchedules() {
   if (adminSchedulesUnsubscribe) adminSchedulesUnsubscribe();
 
-  const gridContainer = document.getElementById("adminSchedulesGrid");
   const scheduleCountEl = document.getElementById("adminActiveSchedulesCount");
-
   const q = query(collection(db, "class_schedules"));
 
   adminSchedulesUnsubscribe = onSnapshot(q, (snapshot) => {
-    const schedules = snapshot.docs.map(d => ({ id: d.id, ...d.data() }));
+    allSchedulesList = snapshot.docs.map(d => ({ id: d.id, ...d.data() }));
 
-    if (scheduleCountEl) scheduleCountEl.textContent = schedules.length.toString();
+    if (scheduleCountEl) scheduleCountEl.textContent = allSchedulesList.length.toString();
 
-    if (!gridContainer) return;
-
-    if (schedules.length === 0) {
-      gridContainer.innerHTML = `
-        <div style="grid-column: 1 / -1; text-align: center; padding: 3rem 1rem; color: var(--text-muted);">
-          <i class="fas fa-calendar-xmark" style="font-size: 3rem; margin-bottom: 1rem; color: var(--text-dim);"></i>
-          <h3>No Class Schedules Active</h3>
-          <p>Add schedules below to automate class-time attendance constraints.</p>
-        </div>
-      `;
-      return;
-    }
-
-    let html = "";
-    schedules.forEach(s => {
-      const safeId = escapeHtml(s.id);
-      html += `
-        <div class="schedule-card">
-          <div style="display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 0.75rem;">
-            <h4 style="font-size: 1.15rem; color: #F8FAFC;">${escapeHtml(s.subject || "Course")}</h4>
-            <span class="brand-badge" style="background: rgba(245, 158, 11, 0.2); color: #FBBF24; border-color: rgba(245, 158, 11, 0.4);">
-              ${escapeHtml(s.day || "All Days")}
-            </span>
-          </div>
-          <div style="font-size: 0.9rem; color: var(--text-secondary); margin-bottom: 0.5rem;">
-            <i class="fas fa-clock" style="color: #60A5FA; width: 18px;"></i> ${escapeHtml(s.startTime || "09:00 AM")} - ${escapeHtml(s.endTime || "10:00 AM")}
-          </div>
-          <div style="font-size: 0.9rem; color: var(--text-secondary); margin-bottom: 0.5rem;">
-            <i class="fas fa-user-tie" style="color: #C084FC; width: 18px;"></i> ${escapeHtml(s.faculty || "Faculty Instructor")}
-          </div>
-          <div style="font-size: 0.9rem; color: var(--text-muted); margin-bottom: 1rem;">
-            <i class="fas fa-door-open" style="color: #34D399; width: 18px;"></i> Room: ${escapeHtml(s.room || "101")} • Sem ${escapeHtml(s.semester || "1")} (${escapeHtml(s.section || "A")})
-          </div>
-          <button class="btn btn-outline btn-sm btn-danger admin-delete-schedule-btn" style="width: 100%;" data-schedule-id="${safeId}">
-            <i class="fas fa-trash-can"></i> Delete Schedule
-          </button>
-        </div>
-      `;
-    });
-
-    gridContainer.innerHTML = html;
-    gridContainer.querySelectorAll(".admin-delete-schedule-btn").forEach(btn => {
-      btn.addEventListener("click", () => window.deleteClassSchedule(btn.dataset.scheduleId));
-    });
+    filterAdminSchedules();
   });
 }
 
-// Add Class Schedule
+export function renderAdminSchedulesGrid(schedules) {
+  const gridContainer = document.getElementById("adminSchedulesGrid");
+  if (!gridContainer) return;
+
+  if (allSchedulesList.length === 0) {
+    gridContainer.innerHTML = `
+      <div style="grid-column: 1 / -1; text-align: center; padding: 3rem 1rem; color: var(--text-muted);">
+        <i class="fas fa-calendar-xmark" style="font-size: 3rem; margin-bottom: 1rem; color: var(--text-dim);"></i>
+        <h3>No Class Schedules Active</h3>
+        <p>Select a registered faculty member on the left to add a timetable.</p>
+      </div>
+    `;
+    return;
+  }
+
+  if (schedules.length === 0) {
+    gridContainer.innerHTML = `
+      <div style="grid-column: 1 / -1; text-align: center; padding: 2.5rem 1rem; color: var(--text-muted);">
+        <i class="fas fa-filter-circle-xmark" style="font-size: 2.5rem; margin-bottom: 0.75rem; color: var(--text-dim);"></i>
+        <h3>No Matching Schedules</h3>
+        <p>Try clearing the faculty filter or search query.</p>
+      </div>
+    `;
+    return;
+  }
+
+  let html = "";
+  schedules.forEach(s => {
+    const safeId = escapeHtml(s.id);
+    const facLabel = s.facultyId
+      ? `${escapeHtml(s.faculty || "Faculty")} (${escapeHtml(s.facultyId)})`
+      : escapeHtml(s.faculty || "Faculty Instructor");
+
+    html += `
+      <div class="schedule-card">
+        <div style="display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 0.75rem;">
+          <h4 style="font-size: 1.15rem; color: #F8FAFC;">${escapeHtml(s.subject || "Course")}</h4>
+          <span class="brand-badge" style="background: rgba(245, 158, 11, 0.2); color: #FBBF24; border-color: rgba(245, 158, 11, 0.4);">
+            ${escapeHtml(s.day || "All Days")}
+          </span>
+        </div>
+        <div style="font-size: 0.9rem; color: var(--text-secondary); margin-bottom: 0.5rem;">
+          <i class="fas fa-clock" style="color: #60A5FA; width: 18px;"></i> ${escapeHtml(s.startTime || "09:00 AM")} - ${escapeHtml(s.endTime || "10:00 AM")}
+        </div>
+        <div style="font-size: 0.9rem; color: var(--text-secondary); margin-bottom: 0.5rem;">
+          <i class="fas fa-user-tie" style="color: #C084FC; width: 18px;"></i> ${facLabel}
+        </div>
+        <div style="font-size: 0.9rem; color: var(--text-muted); margin-bottom: 1rem;">
+          <i class="fas fa-door-open" style="color: #34D399; width: 18px;"></i> Room: ${escapeHtml(s.room || "101")} • Sem ${escapeHtml(s.semester || "1")} (${escapeHtml(s.section || "A")})
+        </div>
+        <button class="btn btn-outline btn-sm btn-danger admin-delete-schedule-btn" style="width: 100%;" data-schedule-id="${safeId}">
+          <i class="fas fa-trash-can"></i> Delete Schedule
+        </button>
+      </div>
+    `;
+  });
+
+  gridContainer.innerHTML = html;
+  gridContainer.querySelectorAll(".admin-delete-schedule-btn").forEach(btn => {
+    btn.addEventListener("click", () => window.deleteClassSchedule(btn.dataset.scheduleId));
+  });
+}
+
+export function filterAdminSchedules() {
+  const searchInput = document.getElementById("adminSchedulesSearchInput");
+  const facultyFilter = document.getElementById("adminSchedulesFacultyFilter");
+
+  const queryText = searchInput ? searchInput.value.toLowerCase().trim() : "";
+  const selectedFacDocId = facultyFilter ? facultyFilter.value.trim() : "";
+  const selectedFac = selectedFacDocId ? allFacultyList.find(f => f.id === selectedFacDocId) : null;
+
+  const filtered = allSchedulesList.filter(s => {
+    if (selectedFac) {
+      const matchDoc = s.facultyDocId === selectedFac.id || s.facultyId === (selectedFac.facultyId || selectedFac.id);
+      const matchUid = selectedFac.uid && s.facultyUid === selectedFac.uid;
+      const matchEmail = selectedFac.email && s.facultyEmail && s.facultyEmail.toLowerCase() === selectedFac.email.toLowerCase();
+      const matchName = !s.facultyDocId && !s.facultyUid && selectedFac.name &&
+        (s.faculty || "").toLowerCase().trim() === selectedFac.name.toLowerCase().trim();
+      if (!matchDoc && !matchUid && !matchEmail && !matchName) return false;
+    }
+
+    if (!queryText) return true;
+    const subj = (s.subject || "").toLowerCase();
+    const sem = String(s.semester || "").toLowerCase();
+    const sec = String(s.section || "").toLowerCase();
+    const room = (s.room || "").toLowerCase();
+    const day = (s.day || "").toLowerCase();
+    const facName = (s.faculty || "").toLowerCase();
+    const facId = (s.facultyId || "").toLowerCase();
+    return subj.includes(queryText) || sem.includes(queryText) || sec.includes(queryText) ||
+      room.includes(queryText) || day.includes(queryText) || facName.includes(queryText) || facId.includes(queryText);
+  });
+
+  renderAdminSchedulesGrid(filtered);
+}
+
+// Add Class Schedule (Strictly linked to a registered Faculty in faculty directory)
 export async function saveClassSchedule(scheduleData) {
-  if (!scheduleData.subject || !scheduleData.faculty || !scheduleData.startTime || !scheduleData.endTime) {
-    showToast("Please fill in all required schedule fields.", "error");
+  if (!scheduleData.subject || !scheduleData.facultyDocId || !scheduleData.startTime || !scheduleData.endTime) {
+    showToast("Please select a registered faculty and fill all required schedule fields.", "error");
+    return false;
+  }
+
+  const registeredFac = allFacultyList.find(f => f.id === scheduleData.facultyDocId);
+  if (!registeredFac) {
+    showToast("Selected faculty is not registered in the Faculty Directory.", "error");
+    return false;
+  }
+
+  const startMins = parseTimeToMinutes(scheduleData.startTime);
+  const endMins = parseTimeToMinutes(scheduleData.endTime);
+  if (startMins === null || endMins === null) {
+    showToast("Enter valid times like '09:00 AM' and '10:00 AM' (or 24h '11:00' - '11:50').", "error");
+    return false;
+  }
+  if (endMins <= startMins) {
+    showToast("End Time must be later than Start Time.", "error");
     return false;
   }
 
   try {
     await addDoc(collection(db, "class_schedules"), {
-      ...scheduleData,
+      subject: scheduleData.subject,
+      semester: scheduleData.semester,
+      section: scheduleData.section,
+      room: scheduleData.room,
+      day: scheduleData.day,
+      startTime: scheduleData.startTime,
+      endTime: scheduleData.endTime,
+      faculty: registeredFac.name || registeredFac.email || "Faculty",
+      facultyId: registeredFac.facultyId || registeredFac.id,
+      facultyDocId: registeredFac.id,
+      facultyUid: registeredFac.uid || "",
+      facultyEmail: (registeredFac.email || "").toLowerCase(),
       createdAt: serverTimestamp()
     });
-    showToast("Class schedule saved successfully!", "success");
+    showToast(`Schedule saved for ${registeredFac.name || registeredFac.facultyId}!`, "success");
     return true;
   } catch (error) {
     showToast("Error saving schedule: " + error.message, "error");
@@ -961,15 +1402,17 @@ export async function initAdminLocationMap() {
   const latIn = document.getElementById("adminGeofenceLat");
   const lngIn = document.getElementById("adminGeofenceLng");
   const radIn = document.getElementById("adminGeofenceRadius");
+  const accIn = document.getElementById("adminGeofenceAccuracy");
   const badgeEl = document.getElementById("adminActiveGeofenceBadge");
 
   if (nameIn) nameIn.value = CLASSROOM_CONFIG.name || "Classroom 101 - Main Academic Block";
   if (latIn) latIn.value = CLASSROOM_CONFIG.lat.toFixed(6);
   if (lngIn) lngIn.value = CLASSROOM_CONFIG.lng.toFixed(6);
   if (radIn) radIn.value = CLASSROOM_CONFIG.radiusMeters || 120;
+  if (accIn) accIn.value = CLASSROOM_CONFIG.maxAccuracyMeters || 150;
 
   if (badgeEl) {
-    badgeEl.innerHTML = `<i class="fas fa-circle-check"></i> Active Radius: ${escapeHtml(CLASSROOM_CONFIG.radiusMeters)}m`;
+    badgeEl.innerHTML = `<i class="fas fa-circle-check"></i> Radius: ${escapeHtml(CLASSROOM_CONFIG.radiusMeters)}m • Max Acc: ${escapeHtml(CLASSROOM_CONFIG.maxAccuracyMeters || 150)}m`;
     badgeEl.style.background = "rgba(16, 185, 129, 0.15)";
     badgeEl.style.color = "#34D399";
     badgeEl.style.borderColor = "rgba(16, 185, 129, 0.3)";
@@ -981,6 +1424,18 @@ export async function initAdminLocationMap() {
     L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
       attribution: "&copy; OpenStreetMap contributors"
     }).addTo(adminMap);
+
+    // Let Admin click directly on the map to set classroom Latitude & Longitude
+    adminMap.on("click", (e) => {
+      const clickedLat = parseFloat(e.latlng.lat.toFixed(6));
+      const clickedLng = parseFloat(e.latlng.lng.toFixed(6));
+      if (latIn) latIn.value = clickedLat.toFixed(6);
+      if (lngIn) lngIn.value = clickedLng.toFixed(6);
+      if (adminGeofenceCircle) {
+        adminGeofenceCircle.setLatLng([clickedLat, clickedLng]);
+      }
+      showToast(`Selected map coordinates: [${clickedLat}, ${clickedLng}]. Click "Save & Apply Geofence" to save.`, "info");
+    });
   } else {
     adminMap.setView([CLASSROOM_CONFIG.lat, CLASSROOM_CONFIG.lng], 15);
   }
@@ -1037,13 +1492,22 @@ export function calibrateClassroomLocation() {
   navigator.geolocation.getCurrentPosition(async (pos) => {
     const newLat = parseFloat(pos.coords.latitude.toFixed(6));
     const newLng = parseFloat(pos.coords.longitude.toFixed(6));
+    const reportedAcc = Math.round(pos.coords.accuracy || 0);
 
     const latIn = document.getElementById("adminGeofenceLat");
     const lngIn = document.getElementById("adminGeofenceLng");
+    const accIn = document.getElementById("adminGeofenceAccuracy");
     if (latIn) latIn.value = newLat.toFixed(6);
     if (lngIn) lngIn.value = newLng.toFixed(6);
 
-    const saved = await updateClassroomConfig({ lat: newLat, lng: newLng });
+    const nextCfg = { lat: newLat, lng: newLng };
+    // If Admin is calibrating from a desktop/laptop with coarse IP/Wi-Fi accuracy, note it
+    if (reportedAcc > (CLASSROOM_CONFIG.maxAccuracyMeters || 150) && reportedAcc <= 500000) {
+      nextCfg.maxAccuracyMeters = Math.min(500000, reportedAcc + 1000);
+      if (accIn) accIn.value = nextCfg.maxAccuracyMeters;
+    }
+
+    const saved = await updateClassroomConfig(nextCfg);
     if (!saved) {
       showToast("Failed to save calibrated classroom location to Firestore.", "error");
       return;
@@ -1056,10 +1520,15 @@ export function calibrateClassroomLocation() {
       }
     }
 
-    showToast(`Classroom Radar calibrated & saved to Firestore: [${newLat}, ${newLng}]`, "success");
+    const badgeEl = document.getElementById("adminActiveGeofenceBadge");
+    if (badgeEl) {
+      badgeEl.innerHTML = `<i class="fas fa-circle-check"></i> Radius: ${escapeHtml(CLASSROOM_CONFIG.radiusMeters)}m • Max Acc: ${escapeHtml(CLASSROOM_CONFIG.maxAccuracyMeters || 150)}m`;
+    }
+
+    showToast(`Classroom Radar calibrated & saved: [${newLat}, ${newLng}] (±${reportedAcc}m GPS accuracy)`, "success");
   }, (err) => {
     showToast("Could not get current location: " + err.message, "error");
-  }, { enableHighAccuracy: true, timeout: 10000 });
+  }, { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 });
 }
 
 // Save Geofence Form Settings
@@ -1070,6 +1539,8 @@ export async function saveGeofenceSettings(e) {
   const lat = parseFloat(document.getElementById("adminGeofenceLat")?.value);
   const lng = parseFloat(document.getElementById("adminGeofenceLng")?.value);
   const radiusMeters = parseInt(document.getElementById("adminGeofenceRadius")?.value, 10);
+  const accRaw = document.getElementById("adminGeofenceAccuracy")?.value;
+  const maxAccuracyMeters = accRaw ? parseInt(accRaw, 10) : (CLASSROOM_CONFIG.maxAccuracyMeters || 150);
 
   if (isNaN(lat) || lat < -90 || lat > 90) {
     showToast("Please enter a valid Latitude between -90 and 90.", "error");
@@ -1079,12 +1550,16 @@ export async function saveGeofenceSettings(e) {
     showToast("Please enter a valid Longitude between -180 and 180.", "error");
     return;
   }
-  if (isNaN(radiusMeters) || radiusMeters < 5) {
-    showToast("Please enter a valid Radius (minimum 5 meters).", "error");
+  if (isNaN(radiusMeters) || radiusMeters < 10 || radiusMeters > 50000) {
+    showToast("Please enter a valid Radius between 10 and 50000 meters.", "error");
+    return;
+  }
+  if (isNaN(maxAccuracyMeters) || maxAccuracyMeters < 20 || maxAccuracyMeters > 500000) {
+    showToast("Please enter a valid Max GPS Accuracy between 20 and 500000 meters.", "error");
     return;
   }
 
-  const saved = await updateClassroomConfig({ lat, lng, radiusMeters, name });
+  const saved = await updateClassroomConfig({ lat, lng, radiusMeters, maxAccuracyMeters, name });
   if (!saved) {
     showToast("Failed to save geofence settings to Firestore.", "error");
     return;
@@ -1093,7 +1568,7 @@ export async function saveGeofenceSettings(e) {
   // Refresh admin map display
   await initAdminLocationMap();
 
-  showToast(`Geofence saved to Firestore! Coordinates: [${lat.toFixed(5)}, ${lng.toFixed(5)}], Radius: ${radiusMeters}m`, "success");
+  showToast(`Geofence saved! [${lat.toFixed(5)}, ${lng.toFixed(5)}], Radius: ${radiusMeters}m, Max Accuracy: ${maxAccuracyMeters}m`, "success");
 }
 
 // Reset Geofence Settings to Campus Default
@@ -1102,6 +1577,7 @@ export async function resetGeofenceSettings() {
     lat: 12.734404,
     lng: 77.293375,
     radiusMeters: 120,
+    maxAccuracyMeters: 150,
     name: "Classroom 101 - Main Academic Block"
   };
 

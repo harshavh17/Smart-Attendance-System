@@ -1,5 +1,6 @@
 {
   "hosting": {
+    "site": "smart-attendance-system-56aaf",
     "public": ".",
     "ignore": [
       "firebase.json",

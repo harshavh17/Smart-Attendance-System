@@ -11,9 +11,6 @@ import {
   createUserWithEmailAndPassword,
   deleteUser,
   sendPasswordResetEmail,
-  updatePassword,
-  EmailAuthProvider,
-  reauthenticateWithCredential,
   db,
   doc,
   setDoc,
@@ -380,18 +377,14 @@ export async function loginFaculty(email, password) {
   }
 }
 
-// Admin-Only Student Creation (Uses secondaryAuth so Admin stays logged in & student gets login password immediately)
+// Admin-Only Student Pre-Enrollment (Student sets their own password via Activate Account)
 export async function adminCreateStudentAccount(studentData, photoDataUrl = "") {
   if (userRole !== "admin" || !currentUser) {
     showToast("Unauthorized: Only an Administrator can add students.", "error");
     return false;
   }
-  if (!studentData.name || !studentData.usn || !studentData.email || !studentData.department || !studentData.password) {
-    showToast("Please fill all required student details including an initial password.", "error");
-    return false;
-  }
-  if (studentData.password.length < 6) {
-    showToast("Student password must be at least 6 characters long.", "error");
+  if (!studentData.name || !studentData.usn || !studentData.email || !studentData.department) {
+    showToast("Please fill all required student details.", "error");
     return false;
   }
 
@@ -402,7 +395,6 @@ export async function adminCreateStudentAccount(studentData, photoDataUrl = "") 
     return false;
   }
 
-  let secondaryUser = null;
   try {
     const existingSnap = await getDoc(doc(db, "students", usnKey));
     if (existingSnap.exists()) {
@@ -410,23 +402,7 @@ export async function adminCreateStudentAccount(studentData, photoDataUrl = "") 
       return false;
     }
 
-    const userCredential = await createUserWithEmailAndPassword(secondaryAuth, cleanEmail, studentData.password);
-    secondaryUser = userCredential.user;
-    const newUid = secondaryUser.uid;
-    await signOut(secondaryAuth);
-    secondaryUser = null;
-
-    await setDoc(doc(db, "users", newUid), {
-      uid: newUid,
-      email: cleanEmail,
-      role: "student",
-      usn: usnKey,
-      createdBy: currentUser.uid,
-      createdAt: serverTimestamp()
-    });
-
     await setDoc(doc(db, "students", usnKey), {
-      uid: newUid,
       studentName: studentData.name.trim(),
       usn: usnKey,
       email: cleanEmail,
@@ -435,26 +411,15 @@ export async function adminCreateStudentAccount(studentData, photoDataUrl = "") 
       section: String(studentData.section || "A").trim().toUpperCase(),
       collegeName: (studentData.college || "Smart Attendance University").trim(),
       photoDataUrl: photoDataUrl || "",
-      faceIdLocked: !!photoDataUrl,
+      faceIdLocked: true,
       createdBy: currentUser.uid,
       createdAt: serverTimestamp()
     });
 
-    showToast(`Student ${studentData.name.trim()} (${usnKey}) registered with login credentials!`, "success");
+    showToast(`Student ${studentData.name.trim()} (${usnKey}) enrolled! They can now set their own password via Activate Account.`, "success");
     return true;
   } catch (error) {
-    if (secondaryUser) {
-      try {
-        await deleteUser(secondaryUser);
-      } catch (cleanupErr) {
-        await signOut(secondaryAuth).catch(() => {});
-      }
-    }
-    let msg = "Failed to register student: " + error.message;
-    if (error.code === "auth/email-already-in-use") {
-      msg = "An account with this email already exists in Firebase Auth.";
-    }
-    showToast(msg, "error");
+    showToast("Failed to register student: " + error.message, "error");
     return false;
   }
 }
@@ -643,9 +608,9 @@ export async function enrollStudentFace(photoDataUrl) {
     return false;
   }
 
-  // Security Check: If Face ID is already enrolled and user is not admin, prevent change!
-  if (studentProfile?.photoDataUrl && studentProfile?.faceIdLocked !== false && userRole !== "admin") {
-    showToast("Face ID is locked! It cannot be changed by the student. Only an Administrator can reset or change your Face ID.", "error");
+  // Security Check: Student can only enroll when Admin explicitly unlocked faceIdLocked = false
+  if (studentProfile?.faceIdLocked !== false && userRole !== "admin") {
+    showToast("Face ID setup is locked. Ask your Administrator to grant Face ID access for your account.", "error");
     return false;
   }
 
@@ -715,47 +680,6 @@ export async function adminUpdateStudentFace(studentId, photoDataUrl) {
   } catch (e) {
     console.error("Admin face update error:", e);
     showToast("Failed to update Face ID: " + e.message, "error");
-    return false;
-  }
-}
-
-// Self-service Password Change (for logged-in Student/User after Admin creates initial password)
-export async function changeCurrentUserPassword(currentPassword, newPassword) {
-  if (!currentUser || !currentUser.email) {
-    showToast("Please sign in first to change your password.", "error");
-    return false;
-  }
-  if (!currentPassword || !newPassword) {
-    showToast("Please enter both your current password and new password.", "error");
-    return false;
-  }
-  if (newPassword.length < 6) {
-    showToast("New password must be at least 6 characters long.", "error");
-    return false;
-  }
-  if (currentPassword === newPassword) {
-    showToast("New password must be different from your current password.", "warning");
-    return false;
-  }
-
-  try {
-    const credential = EmailAuthProvider.credential(currentUser.email, currentPassword);
-    await reauthenticateWithCredential(currentUser, credential);
-    await updatePassword(currentUser, newPassword);
-    showToast("Password updated successfully! Use your new password next time you sign in.", "success");
-    playSoundFeedback("success");
-    return true;
-  } catch (error) {
-    let msg = "Failed to change password: " + error.message;
-    if (error.code === "auth/wrong-password" || error.code === "auth/invalid-credential") {
-      msg = "Current password is incorrect.";
-    } else if (error.code === "auth/weak-password") {
-      msg = "New password is too weak. Choose at least 6 characters.";
-    } else if (error.code === "auth/too-many-requests") {
-      msg = "Too many attempts. Please wait a moment and try again.";
-    }
-    showToast(msg, "error");
-    playSoundFeedback("error");
     return false;
   }
 }

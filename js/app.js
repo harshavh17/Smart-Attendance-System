@@ -8,7 +8,6 @@ import {
   loginFaculty,
   loginAdmin,
   registerStudentAccount,
-  changeCurrentUserPassword,
   requestStudentPasswordReset,
   handleSignOut,
   switchView,
@@ -31,6 +30,7 @@ import {
   closeEnrollFaceModal,
   startEnrollCamera,
   captureEnrollPhoto,
+  handleEnrollPhotoUpload,
   submitEnrollFace,
   openStudentIdCardModal,
   closeStudentIdCardModal
@@ -56,6 +56,11 @@ import {
   saveNewFaculty,
   saveClassSchedule,
   filterAttendanceRecords,
+  filterStudentsDirectory,
+  filterFacultyDirectory,
+  filterAdminSessions,
+  filterAdminSchedules,
+  clearCompletedSessions,
   exportAttendanceCSV,
   exportAttendancePDF,
   printAttendanceReport,
@@ -181,47 +186,6 @@ document.addEventListener("DOMContentLoaded", () => {
     await requestStudentPasswordReset(email);
   });
 
-  // Student Self-Service Change Password Modal
-  const changePwdModal = document.getElementById("changePasswordModal");
-  const closeChangePwdModal = () => {
-    if (changePwdModal) changePwdModal.classList.remove("active");
-    document.getElementById("changePasswordForm")?.reset();
-  };
-
-  document.getElementById("btnOpenChangePassword")?.addEventListener("click", () => {
-    if (changePwdModal) changePwdModal.classList.add("active");
-  });
-  document.getElementById("closeChangePasswordModalBtn")?.addEventListener("click", closeChangePwdModal);
-  document.getElementById("cancelChangePasswordBtn")?.addEventListener("click", closeChangePwdModal);
-
-  document.getElementById("changePasswordForm")?.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const currPwd = document.getElementById("currentPasswordInput").value;
-    const newPwd = document.getElementById("newPasswordInput").value;
-    const confirmPwd = document.getElementById("confirmNewPasswordInput").value;
-
-    if (newPwd !== confirmPwd) {
-      showToast("New password and confirmation do not match.", "error");
-      return;
-    }
-
-    const saveBtn = document.getElementById("saveChangePasswordBtn");
-    if (saveBtn) {
-      saveBtn.disabled = true;
-      saveBtn.innerHTML = `<i class="fas fa-spinner fa-spin"></i> Updating...`;
-    }
-
-    const ok = await changeCurrentUserPassword(currPwd, newPwd);
-    if (ok) {
-      closeChangePwdModal();
-    }
-
-    if (saveBtn) {
-      saveBtn.disabled = false;
-      saveBtn.innerHTML = `<i class="fas fa-check"></i> Update Password`;
-    }
-  });
-
   // Student Sign Up
   studentSignUpForm?.addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -302,53 +266,6 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   });
 
-  // Student Forgot / Reset Password Link
-  document.getElementById("studentForgotPasswordBtn")?.addEventListener("click", async () => {
-    const email = document.getElementById("studentEmailInput")?.value.trim() || "";
-    await requestStudentPasswordReset(email);
-  });
-
-  // Student Self-Service Change Password Modal
-  const changePwdModal = document.getElementById("changePasswordModal");
-  const closeChangePwdModal = () => {
-    if (changePwdModal) changePwdModal.classList.remove("active");
-    document.getElementById("changePasswordForm")?.reset();
-  };
-
-  document.getElementById("btnOpenChangePassword")?.addEventListener("click", () => {
-    if (changePwdModal) changePwdModal.classList.add("active");
-  });
-  document.getElementById("closeChangePasswordModalBtn")?.addEventListener("click", closeChangePwdModal);
-  document.getElementById("cancelChangePasswordBtn")?.addEventListener("click", closeChangePwdModal);
-
-  document.getElementById("changePasswordForm")?.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const currPwd = document.getElementById("currentPasswordInput").value;
-    const newPwd = document.getElementById("newPasswordInput").value;
-    const confirmPwd = document.getElementById("confirmNewPasswordInput").value;
-
-    if (newPwd !== confirmPwd) {
-      showToast("New password and confirmation do not match.", "error");
-      return;
-    }
-
-    const saveBtn = document.getElementById("saveChangePasswordBtn");
-    if (saveBtn) {
-      saveBtn.disabled = true;
-      saveBtn.innerHTML = `<i class="fas fa-spinner fa-spin"></i> Updating...`;
-    }
-
-    const ok = await changeCurrentUserPassword(currPwd, newPwd);
-    if (ok) {
-      closeChangePwdModal();
-    }
-
-    if (saveBtn) {
-      saveBtn.disabled = false;
-      saveBtn.innerHTML = `<i class="fas fa-check"></i> Update Password`;
-    }
-  });
-
   // 7. Global Sign Out
   document.getElementById("navLogoutBtn")?.addEventListener("click", handleSignOut);
   document.getElementById("studentLogoutBtn")?.addEventListener("click", handleSignOut);
@@ -379,6 +296,15 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("closeEnrollFaceModalBtn")?.addEventListener("click", closeEnrollFaceModal);
   document.getElementById("cancelEnrollBtn")?.addEventListener("click", closeEnrollFaceModal);
   document.getElementById("startEnrollCamBtn")?.addEventListener("click", startEnrollCamera);
+  document.getElementById("uploadEnrollPhotoBtn")?.addEventListener("click", () => {
+    document.getElementById("enrollFaceFileInput")?.click();
+  });
+  document.getElementById("enrollFaceFileInput")?.addEventListener("change", (e) => {
+    if (e.target.files && e.target.files[0]) {
+      handleEnrollPhotoUpload(e.target.files[0]);
+      e.target.value = "";
+    }
+  });
   document.getElementById("snapEnrollBtn")?.addEventListener("click", captureEnrollPhoto);
   document.getElementById("saveEnrollFaceBtn")?.addEventListener("click", submitEnrollFace);
 
@@ -413,6 +339,14 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // 14. Admin Search, CSV Export, PDF Export & Calibration
   document.getElementById("attendanceSearchInput")?.addEventListener("input", filterAttendanceRecords);
+  document.getElementById("studentDirectorySearchInput")?.addEventListener("input", filterStudentsDirectory);
+  document.getElementById("studentDirectorySemFilter")?.addEventListener("change", filterStudentsDirectory);
+  document.getElementById("studentDirectorySecFilter")?.addEventListener("change", filterStudentsDirectory);
+  document.getElementById("facultyDirectorySearchInput")?.addEventListener("input", filterFacultyDirectory);
+  document.getElementById("adminSessionsSearchInput")?.addEventListener("input", filterAdminSessions);
+  document.getElementById("adminSchedulesSearchInput")?.addEventListener("input", filterAdminSchedules);
+  document.getElementById("adminSchedulesFacultyFilter")?.addEventListener("change", filterAdminSchedules);
+  document.getElementById("clearCompletedSessionsBtn")?.addEventListener("click", clearCompletedSessions);
   document.getElementById("exportCsvBtn")?.addEventListener("click", exportAttendanceCSV);
   document.getElementById("exportPdfBtn")?.addEventListener("click", exportAttendancePDF);
   document.getElementById("printReportBtn")?.addEventListener("click", exportAttendancePDF);
@@ -455,7 +389,6 @@ document.addEventListener("DOMContentLoaded", () => {
       name: document.getElementById("regStudentName").value.trim(),
       usn: document.getElementById("regStudentUsn").value.trim(),
       email: document.getElementById("regStudentEmail").value.trim(),
-      password: document.getElementById("regStudentPassword").value,
       department: document.getElementById("regStudentDept").value.trim(),
       semester: document.getElementById("regStudentSemester").value.trim(),
       section: document.getElementById("regStudentSection").value.trim(),
@@ -513,7 +446,7 @@ document.addEventListener("DOMContentLoaded", () => {
       subject: document.getElementById("schedSubject").value.trim(),
       semester: document.getElementById("schedSemester").value.trim(),
       section: document.getElementById("schedSection").value.trim(),
-      faculty: document.getElementById("schedFaculty").value.trim(),
+      facultyDocId: document.getElementById("schedFacultySelect").value.trim(),
       room: document.getElementById("schedRoom").value.trim(),
       day: document.getElementById("schedDay").value,
       startTime: document.getElementById("schedStartTime").value,
